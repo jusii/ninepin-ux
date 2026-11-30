@@ -22,7 +22,8 @@ updates. Not part of the firmware build. Run from the repo root.
 ## host tests (gcc, ASan/UBSan)
 
 `hosttest/` runs `http_server.c`, `web_page.c`, `web_auth.c` and `ota.c` against a fake lwIP
-(with a TCP window), a fake 16 MB flash and a fake bootrom, the pad combos in `pads.c` and the lag figures in `lag.c`.
+(with a TCP window), a fake 16 MB flash and a fake bootrom, the pad combos in `pads.c`, the lag
+figures in `lag.c` and network control in `kvmd_api.c`.
 
 ```shell
 R=$PWD; H=$R/tools/rev7-bench/hosttest; B=/tmp/ahp-ci-rev7-bt/src
@@ -40,12 +41,16 @@ gcc $F -o /tmp/ahp_ptext_t $H/profile_text_test.c $R/firmware/src/profile_text.c
 gcc -std=gnu11 -g -O1 -Wall -Wextra -DLAG_HOST_TEST -fsanitize=address,undefined -I $R/firmware/src \
    -o /tmp/ahp_lag_t $H/lag_test.c $R/firmware/src/lag.c
 /tmp/ahp_lag_t
+gcc $F -DCFG_TUSB_MCU=0 -I $H/inc3 -include $H/inc2/fake_sdk.h -o /tmp/ahp_kvmd_t $H/kvmd_test.c \
+   $R/firmware/src/{kvmd_api,kvmd_keys}.c
+/tmp/ahp_kvmd_t
 ```
 
 `test.c` covers the page, the log-in form, sessions, the page password form, the pad combo and
 device name fields, pad profiles (with `profiles.c` on the fake flash: machine tags, a mode's own
 profile, the 16-slot record carried over), the per-group Save and its way back, the Pair button
-and uploads; `pads_test.c` what a combo button does to the outputs and PS + d-pad. `test.c`
+and uploads; `pads_test.c` what a combo button does to the outputs, PS + d-pad and
+network control's hold on a port; `kvmd_test.c` the joystick call, `info`, `lag` and letting go. `test.c`
 writes the rendered page to `page.html` in the current directory: run it from `/tmp`.
 
 `profile_text_test.c` covers the pad profile file format and reads every file in `profiles/`.

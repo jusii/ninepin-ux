@@ -15,6 +15,7 @@
 
 #include "kvmd_api.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,10 @@
 #include "build_stamp.h"
 #include "input_bridge_bt.h"
 #include "kvmd_keys.h"
+#include "lag.h"
 #include "menu.h"
+#include "pad.h"
+#include "platform/amiga/de9.h"
 #include "platform/amiga/keyboard_serial_io.h"
 #include "platform/amiga/quad_mouse.h"
 #include "settings.h"
@@ -46,6 +50,9 @@
 #define KVMD_IDLE_CHECKS        2       // output idle seen this many passes in a row
 #define KVMD_SLOW_DELAY_MS      20
 #define KVMD_BUTTON_MS          50      // shortest press or release of a mouse button
+#define KVMD_JOY_HOLD_MS        100     // a joystick press with finish lasts this long
+#define KVMD_JOY_HOLD_MAX_MS    5000
+#define KVMD_JOY_PLAYERS        2
 // the amiga acknowledges every key code but drops events when they come faster
 // than amigaos takes them (measured on an a4000 with a busy rtg screen: full
 // speed lost keys and key-ups, 30 ms a character none in six lines)
@@ -64,6 +71,7 @@ typedef enum {
     EV_ABS,             // a: x, b: y (-32768..32767)
     EV_PRINT,           // the print buffer
     EV_RESET,
+    EV_JOY,             // a: player, and how long it stays at least (ms) << 8; b: pad_state bits
 } ev_type_t;
 
 typedef struct {
@@ -98,7 +106,14 @@ static char mouse_output[12] = "usb";
 static uint8_t held_mod;
 static uint8_t held_keys[6];
 static uint8_t held_buttons;
+static volatile uint16_t held_joy[KVMD_JOY_PLAYERS];
 static bool shown_active;
+
+// send_joystick's parameters, in pad_state bit order
+static char const *const joy_names[] = {
+    "up", "down", "left", "right", "fire", "fire2", "fire3", "fire4", "l", "r", "play",
+};
+#define JOY_NAMES (sizeof(joy_names) / sizeof(joy_names[0]))
 
 static uint32_t now_ms(void)
 {
@@ -265,32 +280,170 @@ static bool mouse_absolute(void)
 // requests
 //--------------------------------------------------------------------+
 
+// the longer answers are put together here: one request at a time (lwip lock)
+static char big[1600];
+
+/**
+ * append to a json text being built in out; a text that does not fit stays
+ * as it was, and false comes back
+ */
+static bool add(char *out, size_t size, size_t *len, char const *format, ...)
+{
+    va_list args;
+    int n;
+
+    va_start(args, format);
+    n = vsnprintf(out + *len, size - *len, format, args);
+    va_end(args);
+    if ((n < 0) || ((size_t)n >= size - *len)) {
+        out[*len] = 0;
+        return false;
+    }
+    *len += (size_t)n;
+    return true;
+}
+
+/**
+ * @brief text as a json string, quotes included; what json cannot carry as it
+ *        is becomes a space
+ */
+static bool add_string(char *out, size_t size, size_t *len, char const *text, size_t length)
+{
+    size_t start = *len;
+
+    if (!add(out, size, len, "\""))
+        return false;
+    for (size_t i = 0; i < length && text[i]; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        bool ok = (ch == '"' || ch == '\\') ? add(out, size, len, "\\%c", ch)
+                                            : add(out, size, len, "%c", (ch < 0x20 || ch > 0x7e) ? ' ' : ch);
+
+        if (!ok) {
+            *len = start;
+            out[start] = 0;
+            return false;
+        }
+    }
+    if (!add(out, size, len, "\"")) {
+        *len = start;
+        out[start] = 0;
+        return false;
+    }
+    return true;
+}
+
+/**
+ * the de9 port (1 or 2) a player's output is wired to: player 1 on port 2
+ */
+static unsigned joy_port(unsigned player)
+{
+    return 2 - player;
+}
+
+/**
+ * what network control holds on each player: [{"player": 1, "port": 2, "held": ["up", "fire"]}, ..]
+ */
+static void add_joystick(char *out, size_t size, size_t *len)
+{
+    add(out, size, len, "[");
+    for (unsigned p = 0; p < KVMD_JOY_PLAYERS; p++) {
+        uint16_t held = held_joy[p];
+        bool first = true;
+
+        add(out, size, len, "%s{\"player\": %u, \"port\": %u, \"held\": [", p ? ", " : "", p + 1, joy_port(p));
+        for (unsigned i = 0; i < JOY_NAMES; i++) {
+            if (held & (1u << i)) {
+                add(out, size, len, "%s\"%s\"", first ? "" : ", ", joy_names[i]);
+                first = false;
+            }
+        }
+        add(out, size, len, "]}");
+    }
+    add(out, size, len, "]");
+}
+
 static void hid_state(kvmd_response_t *resp)
 {
-    char result[512];
+    size_t len = 0;
 
-    snprintf(result, sizeof(result),
+    add(big, sizeof(big), &len,
         "{\"online\": true, \"busy\": %s, \"connected\": true, "
         "\"keyboard\": {\"online\": true, \"leds\": {\"caps\": %s, \"scroll\": false, \"num\": false}, "
         "\"outputs\": {\"available\": [], \"active\": \"\"}}, "
         "\"mouse\": {\"online\": true, \"absolute\": %s, "
         "\"outputs\": {\"available\": [\"usb\", \"usb_rel\"], \"active\": \"%s\"}}, "
-        "\"jiggler\": {\"enabled\": false, \"active\": false, \"interval\": 0}}",
+        "\"jiggler\": {\"enabled\": false, \"active\": false, \"interval\": 0}, \"joystick\": ",
         print_busy ? "true" : "false", amiga_caps_lock() ? "true" : "false",
         mouse_absolute() ? "true" : "false", mouse_output);
-    reply(resp, 200, result);
+    add_joystick(big, sizeof(big), &len);
+    add(big, sizeof(big), &len, "}");
+    reply(resp, 200, big);
 }
 
+/**
+ * kvmd's info, and under extras what a script driving this board wants to
+ * know: the mode, where the pads go, who the players are
+ */
 static void info(kvmd_response_t *resp)
 {
-    char result[400];
+    run_mode_t mode = run_mode_get();
+    size_t len = 0;
 
-    snprintf(result, sizeof(result),
+    add(big, sizeof(big), &len,
         "{\"meta\": {\"server\": {\"host\": \"%s\"}, \"kvm\": {}}, "
         "\"system\": {\"kvmd\": {\"version\": \"ninepin-ux %s\"}, "
-        "\"platform\": {\"type\": \"ninepin-ux\", \"base\": \"rp2350\"}}, \"hw\": {}, \"extras\": {}}",
-        wifi_name(), ahp_build_stamp);
-    reply(resp, 200, result);
+        "\"platform\": {\"type\": \"ninepin-ux\", \"base\": \"rp2350\"}}, \"hw\": {}, "
+        "\"extras\": {\"ninepin\": {\"mode\": \"%s\", \"keyboard_to\": \"%s\", \"mouse_to\": \"%s\", "
+        "\"pads_to\": \"%s\", \"menu_open\": %s, \"players\": [",
+        wifi_name(), ahp_build_stamp, run_mode_name(mode),
+        run_mode_keyboard_usb(mode) ? "usb" : "amiga", run_mode_mouse_usb(mode) ? "usb" : "de9",
+        run_mode_pads_usb(mode) ? "usb" : "de9", menu_is_open() ? "true" : "false");
+    for (unsigned p = 0; p < KVMD_JOY_PLAYERS; p++) {
+        // the main loop may be rewriting it just now: a copy, its name cut off for certain
+        pad_player_t player = *pads_player((uint8_t)p);
+
+        player.name[sizeof(player.name) - 1] = 0;
+        add(big, sizeof(big), &len, "%s{\"player\": %u, \"port\": %u, \"pad\": ", p ? ", " : "", p + 1, joy_port(p));
+        if (player.active)
+            add_string(big, sizeof(big), &len, player.name, sizeof(player.name));
+        else
+            add(big, sizeof(big), &len, "null");
+        add(big, sizeof(big), &len, ", \"battery\": %u, \"charging\": %s, \"port_is\": \"%s\"}",
+            player.active ? player.battery : 0, (player.active && player.charging) ? "true" : "false",
+            run_mode_pads_usb(mode) ? "usb gamepad" : de9_port_role(joy_port(p) - 1));
+    }
+    add(big, sizeof(big), &len, "]}}}");
+    reply(resp, 200, big);
+}
+
+/**
+ * the lag figures, a line of the report each
+ */
+static void lag(kvmd_response_t *resp)
+{
+    static char text[LAG_REPORT_MAX];
+    size_t len = 0, length = lag_report(text, sizeof(text));
+    bool first = true, all = true;
+
+    add(big, sizeof(big), &len, "{\"lines\": [");
+    for (size_t at = 0; at < length;) {
+        char const *end = memchr(text + at, '\n', length - at);
+        size_t n = end ? (size_t)(end - (text + at)) : length - at;
+        size_t before = len;
+
+        // room kept for the end of the answer
+        if (!add(big, sizeof(big) - 32, &len, "%s", first ? "" : ", ")
+            || !add_string(big, sizeof(big) - 32, &len, text + at, n)) {
+            len = before;
+            big[len] = 0;
+            all = false;
+            break;
+        }
+        first = false;
+        at += n + 1;
+    }
+    add(big, sizeof(big), &len, "], \"complete\": %s}", all ? "true" : "false");
+    reply(resp, 200, big);
 }
 
 static void keymaps(kvmd_response_t *resp)
@@ -443,6 +596,39 @@ static void events(kvmd_request_t const *req, char const *what, kvmd_response_t 
             push(EV_REL, clamp(x, -127, 127), clamp(y, -127, 127));
         else
             push(EV_WHEEL, clamp(y, -127, 127), 0);
+        reply(resp, 200, NULL);
+        return;
+    }
+
+    if (!strcmp(what, "send_joystick")) {
+        long port = 0, player = 0, hold_ms = KVMD_JOY_HOLD_MS;
+        bool has_port = param_int(req->query, "port", &port);
+        bool has_player = param_int(req->query, "player", &player);
+        bool finish = param_bool(req->query, "finish") == 1;
+        uint16_t state = 0;
+
+        // one of the two: a de9 port as the case names it, or a player (a usb gamepad)
+        if ((has_port == has_player) || (has_port && (port < 1 || port > 2))
+            || (has_player && (player < 1 || player > KVMD_JOY_PLAYERS))) {
+            fail(resp, 400, "ValidatorError", "give port=1 or 2 (the de9 port), or player=1 or 2");
+            return;
+        }
+        if (has_port)
+            player = 3 - port;
+        for (unsigned i = 0; i < JOY_NAMES; i++)
+            if (param_bool(req->query, joy_names[i]) == 1)
+                state |= (uint16_t)(1u << i);
+        if (param_int(req->query, "hold_ms", &hold_ms))
+            finish = true;
+        hold_ms = clamp(hold_ms, 20, KVMD_JOY_HOLD_MAX_MS);
+        if (queue_free() < 2) {
+            fail(resp, 503, "BusyError", "the input queue is full; slow down");
+            return;
+        }
+        // everything not named is let go; with finish, all of it after the hold
+        push(EV_JOY, (int32_t)(player - 1) | (finish ? (int32_t)(hold_ms << 8) : 0), state);
+        if (finish)
+            push(EV_JOY, (int32_t)(player - 1), 0);
         reply(resp, 200, NULL);
         return;
     }
@@ -600,6 +786,16 @@ void kvmd_api_handle(kvmd_request_t const *req, kvmd_response_t *resp)
     if (!strcmp(path, "/api/info")) { info(resp); return; }
     if (!strcmp(path, "/api/hid")) { hid_state(resp); return; }
     if (!strcmp(path, "/api/hid/keymaps")) { keymaps(resp); return; }
+    if (!strcmp(path, "/api/lag")) { lag(resp); return; }
+    if (!strcmp(path, "/api/lag/reset")) {
+        if (!post) {
+            fail(resp, 405, "MethodError", "use POST");
+            return;
+        }
+        lag_reset();
+        reply(resp, 200, NULL);
+        return;
+    }
     if (!strncmp(path, "/api/streamer", 13)) {
         fail(resp, 503, "UnavailableError", "this device has no video; use a capture device for the screen");
         return;
@@ -670,6 +866,7 @@ typedef enum {
 
 static step_t step;
 static uint32_t button_hold_until;      // a button change stays at least this long
+static uint32_t joy_hold_until;         // a joystick state with finish, likewise
 static uint32_t key_gap_until;          // the next key event to the amiga not before
 static uint32_t mouse_idle_since;       // mouse_settled()
 static bool mouse_was_idle;
@@ -759,6 +956,23 @@ static void key_event(uint8_t usage, bool down)
         key_gap_until = now_ms() + KVMD_AMIGA_KEY_MS;
 }
 
+static void joy_out(unsigned player, uint16_t state)
+{
+    held_joy[player] = state;
+    pads_net((uint8_t)player, state);
+}
+
+static bool anything_held(void)
+{
+    for (unsigned i = 0; i < 6; i++)
+        if (held_keys[i])
+            return true;
+    for (unsigned p = 0; p < KVMD_JOY_PLAYERS; p++)
+        if (held_joy[p])
+            return true;
+    return held_mod || held_buttons;
+}
+
 static void release_all(void)
 {
     held_mod = 0;
@@ -766,6 +980,10 @@ static void release_all(void)
     held_buttons = 0;
     keyboard_out(0, 0);
     mouse_out(0, 0, 0);
+    for (unsigned p = 0; p < KVMD_JOY_PLAYERS; p++)
+        if (held_joy[p])
+            joy_out(p, 0);
+    joy_hold_until = now_ms();
 }
 
 static void print_finish(int status, char const *error)
@@ -953,8 +1171,7 @@ void kvmd_api_task(void)
 
     // switched off, or the menu opened: let go of everything
     if (!allowed || menu_is_open()) {
-        bool held = held_mod || held_buttons || held_keys[0] || held_keys[1] || held_keys[2]
-            || held_keys[3] || held_keys[4] || held_keys[5];
+        bool held = anything_held();
 
         q_tail = q_head;
         if (print_busy)
@@ -966,8 +1183,8 @@ void kvmd_api_task(void)
     }
 
     // a client that went away does not keep keys down
-    if ((held_mod || held_buttons || held_keys[0]) && (uint32_t)(now_ms() - last_request_ms) >= KVMD_HOLD_RELEASE_MS) {
-        ahprintf("[api] no requests for 60 s: releasing held keys and buttons\n");
+    if (anything_held() && (uint32_t)(now_ms() - last_request_ms) >= KVMD_HOLD_RELEASE_MS) {
+        ahprintf("[api] no requests for 60 s: releasing held keys, buttons and joystick lines\n");
         release_all();
     }
 
@@ -999,6 +1216,8 @@ void kvmd_api_task(void)
         // press and release in one usb report would merge into nothing
         if (ev.type == EV_BUTTON && (int32_t)(now_ms() - button_hold_until) < 0)
             return;
+        if (ev.type == EV_JOY && (int32_t)(now_ms() - joy_hold_until) < 0)
+            return;
 
         q_tail = (q_tail + 1) % KVMD_QUEUE;
         switch (ev.type) {
@@ -1026,6 +1245,10 @@ void kvmd_api_task(void)
                 idle_seen = KVMD_IDLE_CHECKS;
                 print_step();
                 return;
+            case EV_JOY:
+                joy_out((unsigned)(ev.a & 0xff) % KVMD_JOY_PLAYERS, (uint16_t)ev.b);
+                joy_hold_until = now_ms() + (uint32_t)(ev.a >> 8);
+                break;
             case EV_RESET:
                 if (print_busy)
                     print_finish(503, "reset");

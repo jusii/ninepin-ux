@@ -73,6 +73,11 @@ de9_selftest_t de9_selftest(char *out, size_t size);
 void de9_describe(void);
 
 /**
+ * @return what a port (0 or 1) is just now, as de9_describe() names it
+ */
+char const *de9_port_role(unsigned port);
+
+/**
  * @return true if a port is a 1351 or paddles in the stored settings (the
  *         mouse then goes there in c64 mode rather than to usb)
  */

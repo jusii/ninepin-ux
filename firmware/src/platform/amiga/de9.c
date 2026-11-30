@@ -761,6 +761,11 @@ de9_selftest_t de9_selftest(char *out, size_t size)
     return !looped ? DE9_SELFTEST_NO_CABLE : failed ? DE9_SELFTEST_FAIL : DE9_SELFTEST_PASS;
 }
 
+char const *de9_port_role(unsigned port)
+{
+    return (port < DE9_PORTS) ? role_names[roles[port]] : "";
+}
+
 void de9_describe(void)
 {
     for (unsigned port = 0; port < DE9_PORTS; port++)

@@ -289,7 +289,7 @@ since power on (`lag reset`, or Clear, starts again).
 
 ## network control
 
-Keyboard and mouse over Wi-Fi, through a subset of the [PiKVM API](https://docs.pikvm.org/api/).
+Keyboard, mouse and joystick over Wi-Fi, through a subset of the [PiKVM API](https://docs.pikvm.org/api/).
 PiKVM and GL.iNet KVM clients and their MCP servers work with it. The screen has to come from a
 capture device or an IP KVM; the board has no video.
 
@@ -304,11 +304,15 @@ curl -u admin:PASSWORD http://ninepin-xxxx.local/api/hid
 curl -u admin:PASSWORD -X POST --data-binary 'Hello' 'http://ninepin-xxxx.local/api/hid/print?keymap=en-us'
 curl -u admin:PASSWORD -X POST 'http://ninepin-xxxx.local/api/hid/events/send_key?key=Enter&finish=true'
 curl -u admin:PASSWORD -X POST 'http://ninepin-xxxx.local/api/hid/events/send_mouse_relative?delta_x=20&delta_y=0'
+curl -u admin:PASSWORD -X POST 'http://ninepin-xxxx.local/api/hid/events/send_joystick?port=2&up=1&fire=1'
+curl -u admin:PASSWORD http://ninepin-xxxx.local/api/lag
 ```
 
 * Calls: `info`, `hid`, `hid/keymaps`, `hid/print` (`keymap`, `slow`, `delay`, `limit`),
   `hid/events/send_key` (`state`, `finish`), `send_shortcut`, `send_mouse_button`,
-  `send_mouse_move`, `send_mouse_relative`, `send_mouse_wheel`, `hid/reset`, `auth/*`.
+  `send_mouse_move`, `send_mouse_relative`, `send_mouse_wheel`, `send_joystick`, `hid/reset`,
+  `lag`, `lag/reset`, `auth/*`. `send_joystick`, `lag` and the `extras` in `info` are this
+  board's own, not PiKVM's.
 * Keys are web `KeyboardEvent.code` names (`KeyA`, `ShiftLeft`, `MetaLeft` = Left Amiga).
 * `keymap` is the target's layout: `en-us`, `en-gb`, `fi`, `sv`, `de`, `fr`.
 * Input follows the mode, like any keyboard and mouse; the menu blocks it while open.
@@ -316,8 +320,17 @@ curl -u admin:PASSWORD -X POST 'http://ninepin-xxxx.local/api/hid/events/send_mo
 * Mouse on DE9 is relative (`/api/hid` reports `absolute: false`). An absolute move pushes into
   the top-left corner first, then moves by Net screen and Net mouse scale; turn off mouse
   acceleration in Amiga Input prefs. USB-C has a true absolute pointer.
-* Safety: 5 wrong passwords lock that address out for 30 s; held keys and buttons are released
-  after 60 s without a request; "net ctl active" shows on the OLED.
+* `send_joystick` holds lines on a port: `port=1` or `2` (the DE9 port; or `player=1` or `2`,
+  which in USB mode is the gamepad), then `up`, `down`, `left`, `right`, `fire`, `fire2`,
+  `fire3`, `fire4`, `l`, `r`, `play` set to 1. Each call is the whole state of that port: what
+  it does not name is let go, and a call with none lets go of all. `finish=true` lets go by
+  itself after 100 ms, `hold_ms=20..5000` after that long. A pad on the same port still works;
+  either one pressing counts. A port set to a mouse or paddles ignores it.
+* `hid` lists what `send_joystick` holds; `info` has the mode, where keyboard, mouse and pads go,
+  the pad on each port and what the port is set to (`extras.ninepin`).
+* `lag` is the [lag](#lag) section's figures, a line each; `POST lag/reset` clears them.
+* Safety: 5 wrong passwords lock that address out for 30 s; held keys, buttons and joystick
+  lines are released after 60 s without a request; "net ctl active" shows on the OLED.
 
 ## updates
 

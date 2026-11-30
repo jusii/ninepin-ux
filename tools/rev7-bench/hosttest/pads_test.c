@@ -26,7 +26,10 @@ void menu_input(menu_input_t i) { if (i == MENU_IN_OPEN) menu_opens++; }
 static int steps, stepped;
 void pads_profile_step(int step) { steps++; stepped += step; }
 run_mode_t run_mode_get(void) { return RUN_MODE_AMIGA; }
-bool run_mode_pads_usb(run_mode_t m) { (void)m; return false; }
+static bool to_usb;
+bool run_mode_pads_usb(run_mode_t m) { (void)m; return to_usb; }
+static pad_player_t usb[2];
+void pads_output_usb(uint8_t p, pad_player_t const *src) { usb[p] = *src; }
 void input_bridge_handle_mouse(uint8_t slot, hid_mouse_report_t const *r) { (void)slot; (void)r; }
 static hid_keyboard_report_t kb; static int kb_reports; static uint8_t kb_slot;
 void input_bridge_handle_keyboard(uint8_t slot, hid_keyboard_report_t const *r, input_bridge_keyboard_sink_t const *k) { (void)k; kb = *r; kb_reports++; kb_slot = slot; }
@@ -190,6 +193,58 @@ int main(void)
         assert(fast_corrected == 0 && fast_reports == taken);
         assert(taken > 20000 && refused_merge > 1000);
         printf("pads: fast path took %d of 300000 reports, none put right\n", taken);
+    }
+
+    // network control's hold on a player's output
+    {
+        pad_input_t n;
+        pads_fast_t f;
+
+        memset(&s, 0, sizeof(s)); menu_open = false; fast_port_ok = true; fast_wanted = true;
+        pads_init(); de9[0] = de9[1] = 0;
+        memset(&n, 0, sizeof(n)); n.hat = PAD_HAT_CENTRED; memcpy(n.defaults, d, 7);
+
+        // no pad at all: the lines are held, and let go
+        pads_net(0, PAD_UP | PAD_FIRE); assert(de9[0] == (PAD_UP | PAD_FIRE) && de9[1] == 0);
+        assert(pads_player(0)->active && !strcmp(pads_player(0)->name, "network") && !pads_player(1)->active);
+        pads_net(1, PAD_LEFT); assert(de9[1] == PAD_LEFT);
+        pads_net(0, 0); pads_net(1, 0); assert(de9[0] == 0 && de9[1] == 0 && !pads_player(0)->active);
+        pads_net(2, PAD_FIRE); pads_net(0, 0x8000); assert(de9[0] == 0 && de9[1] == 0);
+
+        // on top of a pad: either one pressing counts, each lets go of its own
+        pads_connected(0, 1, "pad", NULL);
+        n.buttons = 1u << 2; pads_report(0, &n); assert(de9[0] == PAD_FIRE2);
+        pads_net(0, PAD_UP); assert(de9[0] == (PAD_UP | PAD_FIRE2) && !strcmp(pads_player(0)->name, "pad"));
+        n.buttons = 0; pads_report(0, &n); assert(de9[0] == PAD_UP);
+        // the fast path stands back whilst the network holds lines there
+        n.buttons = 1u << 1; pads_fast(0, &n, &f); assert(!f.done);
+        pads_report_fast(0, &n, &f); assert(de9[0] == (PAD_UP | PAD_FIRE));
+        pads_net(0, 0); assert(de9[0] == PAD_FIRE);
+        n.buttons = 0; pads_fast(0, &n, &f); assert(f.done && de9[0] == 0); pads_report_fast(0, &n, &f);
+        // a hold on the other player leaves this pad its fast path
+        pads_net(1, PAD_FIRE); n.buttons = 1u << 1; pads_fast(0, &n, &f); assert(f.done);
+        pads_report_fast(0, &n, &f); assert(de9[0] == PAD_FIRE && de9[1] == PAD_FIRE);
+        n.buttons = 0; pads_report(0, &n);
+        // swap moves the pad, not the hold: the hold names the output
+        s.pad_swap = 1; pads_task(); assert(de9[1] == PAD_FIRE && de9[0] == 0);
+        n.buttons = 1u << 2; pads_report(0, &n); assert(de9[1] == (PAD_FIRE | PAD_FIRE2));
+        n.buttons = 0; pads_report(0, &n); s.pad_swap = 0; pads_net(1, 0); pads_task(); assert(de9[0] == 0 && de9[1] == 0);
+        // the menu takes the outputs; the hold is back when it closes (the api lets go itself)
+        pads_net(0, PAD_DOWN); menu_open = true; pads_task(); assert(de9[0] == 0);
+        menu_open = false; pads_task(); assert(de9[0] == PAD_DOWN);
+        pads_net(0, 0);
+
+        // to a usb host: a d-pad and the pad's own buttons, or 1.. with no pad
+        to_usb = true; pads_task();
+        pads_net(0, PAD_UP | PAD_RIGHT | PAD_FIRE);
+        assert(usb[0].active && usb[0].input.dpad == (PAD_UP | PAD_RIGHT) && usb[0].input.hat == PAD_HAT_CENTRED);
+        assert(usb[0].input.buttons == (1u << 1));           // the dualsense's cross
+        pads_net(1, PAD_FIRE | PAD_FIRE2);
+        assert(usb[1].active && usb[1].input.buttons == 0x3 && usb[1].input.dpad == 0);
+        pads_net(0, 0); pads_net(1, 0);
+        assert(usb[0].input.buttons == 0 && usb[0].input.dpad == 0 && !usb[1].active);
+        to_usb = false; pads_task();
+        pads_disconnected(0);
     }
 
     printf("pads: all passed\n");

@@ -80,6 +80,9 @@ static uint32_t autofire_at;
 static volatile uint8_t fast_place[INPUT_BRIDGE_MAX_SLOTS];
 static pads_fast_t const *report_fast;      // of the report being handled
 
+// what network control holds on each output player (after swap), pad_state bits
+static uint16_t net_state[PADS_PLAYERS];
+
 void __attribute__((weak)) pads_output_de9(uint8_t player, uint16_t state)
 {
     (void)player;
@@ -280,6 +283,32 @@ static int8_t player_of(uint8_t slot)
     return -1;
 }
 
+/**
+ * network control's hold on a player, on top of whatever pad is there: the
+ * digital state for the de9 ports, and the same as a d-pad and buttons for a
+ * usb host (the pad's own buttons for fire 1.., or 1.. with no pad)
+ */
+static void net_overlay(pad_player_t *player, uint16_t held)
+{
+    if (!player->active) {
+        memset(player, 0, sizeof(*player));
+        player->active = true;
+        player->input.hat = PAD_HAT_CENTRED;
+        snprintf(player->name, sizeof(player->name), "network");
+    }
+    player->state |= held;
+    if (held & PAD_DIRECTIONS) {
+        player->input.dpad |= (uint8_t)(held & PAD_DIRECTIONS);
+        player->input.hat = PAD_HAT_CENTRED;
+    }
+    for (unsigned i = 0; i < PAD_LOGICAL_BUTTONS; i++) {
+        unsigned own = player->input.defaults[i] ? player->input.defaults[i] : i + 1;
+
+        if ((held & (PAD_FIRE << i)) && (own >= 1) && (own <= 16))
+            player->input.buttons |= (uint16_t)(1u << (own - 1));
+    }
+}
+
 static void route(void)
 {
     settings_t const *s = settings_get();
@@ -323,6 +352,10 @@ static void route(void)
         next[0] = next[1];
         next[1] = t;
     }
+
+    for (unsigned p = 0; p < PADS_PLAYERS; p++)
+        if (net_state[p])
+            net_overlay(&next[p], net_state[p]);
 
     route_keys(captured);
 
@@ -381,8 +414,13 @@ static void route(void)
             for (unsigned p = 0; p < PADS_PLAYERS; p++) {
                 int16_t slot = places[p].slot;
 
-                if (places[p].connected && (slot >= 0) && slots[slot].present && !slots[slot].quarantine)
-                    place[slot] = (uint8_t)((s->pad_swap ? (PADS_PLAYERS - 1 - p) : p) + 1);
+                unsigned to = s->pad_swap ? (PADS_PLAYERS - 1 - p) : p;
+
+                // not whilst network control holds lines there too: the pad
+                // alone does not say what they are
+                if (places[p].connected && (slot >= 0) && slots[slot].present && !slots[slot].quarantine
+                    && !net_state[to])
+                    place[slot] = (uint8_t)(to + 1);
             }
         }
         for (unsigned i = 0; i < INPUT_BRIDGE_MAX_SLOTS; i++)
@@ -428,6 +466,7 @@ void pads_init(void)
 {
     memset(slots, 0, sizeof(slots));
     memset(out, 0, sizeof(out));
+    memset(net_state, 0, sizeof(net_state));
     for (unsigned p = 0; p < PADS_PLAYERS; p++) {
         places[p].slot = -1;
         places[p].connected = false;
@@ -625,6 +664,14 @@ void pads_task(void)
     route();
 }
 
+void pads_net(uint8_t player, uint16_t state)
+{
+    if (player >= PADS_PLAYERS)
+        return;
+    net_state[player] = (uint16_t)(state & (PAD_DIRECTIONS | PAD_BUTTONS));
+    route();
+}
+
 pad_player_t const *pads_player(uint8_t player)
 {
     return (player < PADS_PLAYERS) ? &out[player] : NULL;
@@ -648,8 +695,8 @@ void pads_describe(void)
         ahprintf("no pads\n");
 
     for (unsigned p = 0; p < PADS_PLAYERS; p++)
-        ahprintf("player %u: %s%s, state 0x%03x\n", p + 1, out[p].active ? out[p].name : "-",
-            ((p == 0) && s->pad_merge) ? " (all pads merged)" : "", out[p].state);
+        ahprintf("player %u: %s%s, state 0x%03x, network holds 0x%03x\n", p + 1, out[p].active ? out[p].name : "-",
+            ((p == 0) && s->pad_merge) ? " (all pads merged)" : "", out[p].state, net_state[p]);
     ahprintf("swap %u, merge %u, out to %s\n", s->pad_swap, s->pad_merge,
         run_mode_pads_usb(run_mode_get()) ? "usb-c" : "de9 ports");
 }

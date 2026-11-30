@@ -137,6 +137,13 @@ void pads_task(void);
 void pads_release_all(void);
 
 /**
+ * @brief Network control holds these directions and buttons on a player's
+ *        output (0 or 1, after swap and merge), on top of any pad there; 0
+ *        lets go. the menu still takes the outputs whilst open. Main loop.
+ */
+void pads_net(uint8_t player, uint16_t state);
+
+/**
  * @return the player wired out as player 0 or 1 (after swap and merge)
  */
 pad_player_t const *pads_player(uint8_t player);
