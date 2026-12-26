@@ -103,8 +103,8 @@ static void action_net_update(void);
     { label, ITEM_GROUP, 0, NULL, NULL, NULL, group, G_TOP, false }
 #define REMAP_PC(n) \
     { "PC remap " #n, ITEM_REMAP, offsetof(settings_t, kb_remap), NULL, NULL, NULL, (n) - 1, G_KEYBOARD, false }
-#define REMAP_A4000(n) \
-    { "A4000 remap " #n, ITEM_REMAP, offsetof(settings_t, ak_remap), NULL, NULL, NULL, (n) - 1, G_KEYBOARD, true }
+#define REMAP_AMIGA(n) \
+    { "Amiga remap " #n, ITEM_REMAP, offsetof(settings_t, ak_remap), NULL, NULL, NULL, (n) - 1, G_KEYBOARD, true }
 
 // the top level first, what is changed most often at its head; "save & exit"
 // and "cancel" stay the last two (ITEM_SAVE)
@@ -139,12 +139,12 @@ static const menu_item_t items[] = {
     CHOICE(G_KEYBOARD, "Help key",      kb_help,        names_kb_help,      NULL),
     CHOICE(G_KEYBOARD, "Del key",       kb_delete,      names_kb_delete,    NULL),
     CHOICE(G_KEYBOARD, "ISO key",       kb_iso,         names_kb_iso,       NULL),
-    CHOICE(G_KEYBOARD, "A4000 numpad ( )", ak_parens,   names_ak_parens,    NULL),
+    CHOICE(G_KEYBOARD, "Amiga numpad ( )", ak_parens,   names_ak_parens,    NULL),
     CHOICE(G_KEYBOARD, "Ctrl-Amiga-Amiga", ak_cad,      names_ak_cad,       NULL),
     REMAP_PC(1), REMAP_PC(2), REMAP_PC(3), REMAP_PC(4),
     REMAP_PC(5), REMAP_PC(6), REMAP_PC(7), REMAP_PC(8),
-    REMAP_A4000(1), REMAP_A4000(2), REMAP_A4000(3), REMAP_A4000(4),
-    REMAP_A4000(5), REMAP_A4000(6), REMAP_A4000(7), REMAP_A4000(8),
+    REMAP_AMIGA(1), REMAP_AMIGA(2), REMAP_AMIGA(3), REMAP_AMIGA(4),
+    REMAP_AMIGA(5), REMAP_AMIGA(6), REMAP_AMIGA(7), REMAP_AMIGA(8),
 
     CHOICE(G_BT, "Bluetooth",           bt_enabled,     names_off_on,       NULL),
     CHOICE(G_BT, "BT pairing",          bt_pairing,     names_bt_pairing,   NULL),
@@ -296,7 +296,7 @@ static void render(char lines[MENU_LINES][MENU_COLS + 1])
         settings_remap_t const *remap = (settings_remap_t const *)item_value(cursor) + item->slot;
 
         if (learning == 1)
-            snprintf(lines[2], MENU_COLS + 1, item->from_amiga ? " press A4000 key" : " press PC key");
+            snprintf(lines[2], MENU_COLS + 1, item->from_amiga ? " press Amiga key" : " press PC key");
         else if (learning == 2)
             snprintf(lines[2], MENU_COLS + 1, " press its new key");
         else if (!remap->source)

@@ -77,7 +77,7 @@ static const web_choice_t choices[] = {
     CHOICE(NULL, "kb_help", "Help key", kb_help, kb_help),
     CHOICE(NULL, "kb_delete", "Del key", kb_delete, kb_delete),
     CHOICE(NULL, "kb_iso", "ISO key", kb_iso, kb_iso),
-    CHOICE("A4000 keyboard to USB", "ak_parens", "Numpad ( )", ak_parens, ak_parens),
+    CHOICE("Amiga keyboard to USB", "ak_parens", "Numpad ( )", ak_parens, ak_parens),
     CHOICE(NULL, "ak_cad", "Ctrl-Amiga-Amiga", ak_cad, ak_cad),
     CHOICE("Bluetooth", "bt_enabled", "Bluetooth", bt_enabled, off_on),
     CHOICE(NULL, "bt_pairing", "Pairing", bt_pairing, bt_pairing),

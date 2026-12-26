@@ -35,7 +35,7 @@ The flash holds two firmware slots; every later update goes into the free one.
 
 BOOT held 1 s steps the mode; the board remembers it.
 
-| mode | keyboards | mice | pads | A4000 keyboard |
+| mode | keyboards | mice | pads | real Amiga keyboard |
 |---|---|---|---|---|
 | `amiga` | Amiga keyboard port | DE9 port set to mouse | DE9 ports | Amiga |
 | `c64` | USB-C | USB-C, or a DE9 port set to 1351 or paddles | DE9 ports | USB-C |
@@ -98,10 +98,10 @@ the setting visited last. Defaults in **bold**.
 * Help key (the PC key that gives Amiga Help): **insert**, home, page up, F11, none
 * Del key: **delete**, backspace, none
 * ISO key (the key next to left shift): **backslash**, amiga iso key
-* A4000 numpad ( ) (A4000 keyboard to USB-C): **keypad keys** (Linux, any layout), US/UK, Nordic/DE, French
+* Amiga numpad ( ) (Amiga keyboard to USB-C): **keypad keys** (Linux, any layout), US/UK, Nordic/DE, French
 * Ctrl-Amiga-Amiga: **nothing**, ctrl-alt-del
 * PC remap 1-8: Enter, press the key, press its new meaning. Left / right clears.
-* A4000 remap 1-8: as PC remap
+* Amiga remap 1-8: as PC remap
 
 **Bluetooth ›**
 * Bluetooth: off, **on**
