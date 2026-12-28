@@ -43,4 +43,21 @@ size_t profile_text_write(profile_t const *profile, char *out, size_t size);
  */
 bool profile_text_read(char const *text, size_t length, profile_t *profile, char *error, size_t error_size);
 
+#define PROFILE_TEXT_HEAD        "ninepin-ux pad profile"    // a profile's first line
+#define PROFILE_TEXT_COMBO_MAX   72
+
+/**
+ * @brief One combo as the text after "combo=".
+ *
+ * @return its length, 0 for an unused slot
+ */
+size_t profile_text_combo_write(settings_combo_t const *combo, char *out, size_t size);
+
+/**
+ * @brief Read the text after "combo=" (taken apart in place).
+ *
+ * @return false if it names no such button, output or key
+ */
+bool profile_text_combo_read(char *value, settings_combo_t *combo);
+
 #endif // _PROFILE_TEXT_H

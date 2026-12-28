@@ -30,7 +30,10 @@
 #include "profile_text.h"
 #include "profiles.h"
 #include "lag.h"
+#include "build_stamp.h"
+#include "manage.h"
 #include "selftest.h"
+#include "settings_text.h"
 #include "settings.h"
 #include "util/output.h"
 #include "web_auth.h"
@@ -44,7 +47,7 @@
 #define HTTP_CONNECTIONS        4
 #define HTTP_REQUEST_MAX        3072    // the request head and a settings form
 #define HTTP_SMALL_MAX          2048    // a response head and a short page
-#define HTTP_PAGE_MAX           24576   // the settings page
+#define HTTP_PAGE_MAX           32768   // the settings page, a settings file either way
 #define HTTP_POLL_INTERVAL      4       // tcp_poll ticks of 0.5 s: every 2 s
 #define HTTP_IDLE_POLLS         10      // ~20 s without progress closes
 #define HTTP_BOUNDARY_MAX       70      // rfc 2046
@@ -82,6 +85,10 @@ typedef enum {
     FORM_TYPE_STOP,     // and the end of one being typed
     FORM_SELFTEST,      // the board's test of itself
     FORM_LAG_RESET,     // the lag figures cleared
+    FORM_MANAGE,        // network management: on, off, a new key
+    FORM_CONFIG_FILE,   // the settings as a file to keep
+    FORM_CONFIG_RESTORE, // and from one (multipart, read into page[])
+    FORM_RESET,         // the settings as new, or the factory's
 } form_kind_t;
 
 typedef struct {
@@ -94,6 +101,9 @@ typedef struct {
     char const *api_method, *api_path, *api_query;
     uint32_t wait_id;                       // CONN_API_WAIT: the answer's ticket
     char page_at[24];                       // CONN_PAGE_WAIT: the group to come back to
+    bool big;                               // the body is read into page[], not request[]
+    size_t big_len;
+    bool json;                              // short answers go out as json (an upload over the api)
 
     // the request
     char request[HTTP_REQUEST_MAX + 1];
@@ -427,6 +437,20 @@ static bool respond_message(http_conn_t *c, int status, char const *title, char 
     char const *header = extra_head ? strstr(extra_head, "Refresh: ") : NULL;
     size_t body_len;
 
+    if (c->json) {
+        char escaped[400];
+        int n;
+
+        settings_text_escape(escaped, sizeof(escaped), message);
+        if (status >= 400)
+            n = (int)kvmd_api_error(c->small, sizeof(c->small) - 320,
+                (status == 401) ? "UnauthorizedError" : (status == 403) ? "ForbiddenError"
+                : (status == 503) ? "UnavailableError" : "NotDoneError", escaped);
+        else
+            n = snprintf(c->small, sizeof(c->small) - 320, "{\"ok\": true, \"result\": {\"note\": \"%s\"}}", escaped);
+        return respond_typed(c, status, "application/json", c->small, (n > 0) ? (size_t)n : 0, extra_head);
+    }
+
     // the same again inside the page, for browsers that ignore the header
     if (header)
         snprintf(refresh, sizeof(refresh), "%.*s", (int)strcspn(header + 9, "\r"), header + 9);
@@ -503,6 +527,8 @@ static bool page_waits(char const *at)
     // the self-test is waited for as long as a look for a release is
     if (at && (strcmp(at, "selftest") == 0))
         return selftest_running();
+    if (at && ((strcmp(at, "manage") == 0) || (strcmp(at, "config") == 0)))
+        return manage_busy();
     return wifi_page_busy() && !wifi_page_storing();
 }
 
@@ -512,6 +538,8 @@ static char const *page_note(char const *at)
     if (at && ((strcmp(at, "update") == 0) || (strcmp(at, "typed") == 0) || (strcmp(at, "selftest") == 0)
         || (strcmp(at, "lag") == 0)))
         return NULL;
+    if (at && ((strcmp(at, "manage") == 0) || (strcmp(at, "config") == 0)))
+        return manage_result();
     return wifi_page_storing() ? "Saved." : wifi_page_result();
 }
 
@@ -966,11 +994,127 @@ static bool handle_selftest(http_conn_t *c, char const *body)
     return respond_message(c, 303, "Running", "The board tests itself now.", saved_location("Location: ", "selftest"));
 }
 
+/**
+ * network management: its switch, a new key
+ */
+static bool handle_manage(http_conn_t *c, char const *body)
+{
+    char value[4] = "";
+    manage_ask_t what;
+
+    if (!token_given(body))
+        return respond_message(c, 400, "Not done", "The page is out of date: reload it and try again.", NULL);
+    if (web_page_field(body, "newkey", value, sizeof(value)) && !strcmp(value, "1"))
+        what = MANAGE_ASK_NEW_KEY;
+    else if (web_page_field(body, "manage", value, sizeof(value)) && (!strcmp(value, "0") || !strcmp(value, "1")))
+        what = (value[0] == '1') ? MANAGE_ASK_ON : MANAGE_ASK_OFF;
+    else
+        return respond_message(c, 400, "Not done", "Say whether network management is on or off.", NULL);
+    if (!manage_ask(what))
+        return respond_message(c, 503, "Not done", "The board is still at the previous request; try again.", NULL);
+    ahprintf("[web] network management: %s\n", (what == MANAGE_ASK_NEW_KEY) ? "new key"
+        : (what == MANAGE_ASK_ON) ? "on" : "off");
+    return respond_message(c, 303, "Done", "The settings follow.", saved_location("Location: ", "manage"));
+}
+
+/**
+ * the settings as a file to keep
+ */
+static bool handle_config_file(http_conn_t *c, char const *body)
+{
+    char head[96], title[64];
+    size_t length;
+
+    if (!token_given(body))
+        return respond_message(c, 400, "Not done", "The page is out of date: reload it and try again.", NULL);
+    if (page_owner && (page_owner != c))
+        return respond_message(c, 503, "Busy", "Another page is on its way out; try again in a moment.",
+            "Retry-After: 1\r\n");
+    page_owner = c;
+    snprintf(title, sizeof(title), "%s, firmware %s", wifi_name(), ahp_version);
+    length = settings_text_write(page, sizeof(page), settings_get(), title);
+    if (!length) {
+        page_owner = NULL;
+        return respond_message(c, 500, "Not done", "The settings did not fit their file.", NULL);
+    }
+    // a device name has nothing a file name or this header cannot hold
+    snprintf(head, sizeof(head), "Content-Disposition: attachment; filename=\"%s-settings.txt\"\r\n", wifi_name());
+    ahprintf("[web] settings: file\n");
+    return respond_typed(c, 200, "text/plain; charset=utf-8", page, length, head);
+}
+
+static char const *multipart_field(char const *body, size_t body_len, char const *boundary, char const *name,
+    size_t *length);
+static bool multipart_boundary(http_conn_t const *c, char boundary[HTTP_BOUNDARY_MAX + 1]);
+
+/**
+ * the settings from a file
+ */
+static bool handle_config_restore(http_conn_t *c, char const *body)
+{
+    char boundary[HTTP_BOUNDARY_MAX + 1];
+    char error[112] = "";
+    settings_text_t *staging = manage_staging();
+    size_t length;
+    char const *value;
+    bool identity, keep;
+
+    if (!multipart_boundary(c, boundary))
+        return respond_message(c, 400, "Not restored", "That was not a file from this page's form.", NULL);
+    value = multipart_field(body, c->content_length, boundary, "t", &length);
+    if (!value || (length != strlen(token)) || (memcmp(value, token, length) != 0))
+        return respond_message(c, 400, "Not restored", "The page is out of date: reload it and try again.", NULL);
+    if (!staging)
+        return respond_message(c, 503, "Not restored", "The board is still at the previous request; try again.", NULL);
+
+    identity = multipart_field(body, c->content_length, boundary, "identity", &length) != NULL;
+    keep = multipart_field(body, c->content_length, boundary, "keep", &length) != NULL;
+    value = multipart_field(body, c->content_length, boundary, "file", &length);
+    if (!value || !length)
+        return respond_message(c, 400, "Not restored", "Choose a settings file first.", NULL);
+
+    settings_text_begin(staging, settings_get(), SETTINGS_TEXT_FILE | (identity ? SETTINGS_TEXT_IDENTITY : 0));
+    if (!settings_text_read(staging, value, length, error, sizeof(error)))
+        return respond_message(c, 400, "Not restored", error, NULL);
+    if (!manage_restore(keep))
+        return respond_message(c, 503, "Not restored", "The board is still at the previous request; try again.", NULL);
+
+    ahprintf("[web] settings: from a file%s\n", identity ? ", its name and network too" : "");
+    return respond_message(c, 303, "Restored", "The board stores the settings from the file now.",
+        saved_location("Location: ", "config"));
+}
+
+/**
+ * the settings as new, or the board as the factory left it
+ */
+static bool handle_reset(http_conn_t *c, char const *body)
+{
+    char kind[12] = "", sure[4] = "";
+    bool factory;
+
+    if (!token_given(body))
+        return respond_message(c, 400, "Not done", "The page is out of date: reload it and try again.", NULL);
+    if (!web_page_field(body, "kind", kind, sizeof(kind)) || (strcmp(kind, "settings") && strcmp(kind, "factory")))
+        return respond_message(c, 400, "Not done", "Say which reset.", NULL);
+    if (!web_page_field(body, "sure", sure, sizeof(sure)) || strcmp(sure, "1"))
+        return respond_message(c, 400, "Not done", "Tick the box first: a reset cannot be undone.", NULL);
+    factory = kind[0] == 'f';
+    if (!manage_ask(factory ? MANAGE_ASK_FACTORY : MANAGE_ASK_RESET))
+        return respond_message(c, 503, "Not done", "The board is still at the previous request; try again.", NULL);
+    ahprintf("[web] reset: %s\n", kind);
+    if (factory)
+        return respond_message(c, 200, "Factory defaults", "The board goes back to the factory defaults now: its "
+            "settings, pad profiles, Wi-Fi details, passwords, api key and Bluetooth bonds are forgotten and "
+            "Wi-Fi goes off. This connection ends.", NULL);
+    return respond_message(c, 303, "Reset", "The settings follow.", saved_location("Location: ", "config"));
+}
+
 static bool handle_form(http_conn_t *c)
 {
     static settings_t submitted;    // lwip callbacks do not nest
-    char *body = c->request + c->head_len;
+    char *body = c->big ? page : c->request + c->head_len;
     char error[96] = "";
+    char keep[4] = "";
     settings_t const *current = settings_get();
     char const *new_name;
     char profile_name[PROFILE_NAME_LEN + 4] = "";
@@ -997,12 +1141,18 @@ static bool handle_form(http_conn_t *c)
         case FORM_TYPE_STOP:        return handle_type_stop(c, body);
         case FORM_SELFTEST:         return handle_selftest(c, body);
         case FORM_LAG_RESET:        return handle_lag_reset(c, body);
+        case FORM_MANAGE:           return handle_manage(c, body);
+        case FORM_CONFIG_FILE:      return handle_config_file(c, body);
+        case FORM_CONFIG_RESTORE:   return handle_config_restore(c, body);
+        case FORM_RESET:            return handle_reset(c, body);
         default:            break;
     }
 
     // the save button pressed, before the parser takes the body apart
     if (!web_page_field(body, "g", at, sizeof(at)))
         at[0] = 0;
+    if (!web_page_field(body, "wifi_keep", keep, sizeof(keep)))
+        keep[0] = 0;
 
     // the profile's name, likewise
     if (c->form == FORM_PROFILE_SAVE) {
@@ -1026,6 +1176,9 @@ static bool handle_form(http_conn_t *c)
     if (!web_page_parse(body, &submitted, error, sizeof(error)))
         return respond_message(c, 400, "Not saved", error, NULL);
 
+    if (wifi_page_busy())
+        return respond_message(c, 503, "Not saved", "The previous save is still being stored; try again.", NULL);
+    wifi_page_keep(keep[0] == '1');
     if (!wifi_page_profile_submit((c->form == FORM_PROFILE_SAVE) ? WIFI_PROFILE_SAVE : WIFI_PROFILE_NONE,
             &submitted, profile_name, machine))
         return respond_message(c, 503, "Not saved", "The previous save is still being stored; try again.", NULL);
@@ -1041,9 +1194,10 @@ static bool handle_form(http_conn_t *c)
 
     if (wifi_changed && submitted.wifi_mode == SETTINGS_WIFI_JOIN)
         snprintf(text, sizeof(text), "The board stores the settings and joins \"%s\" now; this connection ends. "
-            "Find it again at http://%s.local/%s.",
+            "Find it again at http://%s.local/%s.%s",
             submitted.wifi_ssid, new_name,
-            submitted.page_open ? "" : " and log in with the page password (board menu: Show page password)");
+            submitted.page_open ? "" : " and log in with the page password (board menu: Show page password)",
+            (keep[0] == '1') ? "" : " If it cannot join within 30 s it comes back as it was.");
     else if (wifi_changed && submitted.wifi_mode == SETTINGS_WIFI_OFF)
         snprintf(text, sizeof(text), "The board stores the settings and switches Wi-Fi off now.");
     else if (wifi_changed)
@@ -1192,14 +1346,25 @@ static bool upload_finish(http_conn_t *c)
     return respond_message(c, taken ? 200 : 400, taken ? "Update received" : "Update not installed", text, NULL);
 }
 
+static bool upload_start(http_conn_t *c);
+
 static bool upload_begin(http_conn_t *c, char const *query)
 {
-    size_t length;
-    char const *type = header_value(c, "Content-Type", &length);
     char given[sizeof(token)];
 
     if (!query || !query_value(query, "t", given, sizeof(given)) || strcmp(given, token) != 0)
         return respond_after_body(c, 403, "Not taken", "The page is out of date: reload it and try again.", NULL);
+    return upload_start(c);
+}
+
+/**
+ * a firmware follows, from whoever was allowed to send it
+ */
+static bool upload_start(http_conn_t *c)
+{
+    size_t length;
+    char const *type = header_value(c, "Content-Type", &length);
+
     if (upload_owner)
         return respond_after_body(c, 409, "Busy", "Another update is on its way in.", NULL);
     if (c->content_length > HTTP_UPLOAD_MAX)
@@ -1275,9 +1440,10 @@ static bool api_dispatch(http_conn_t *c)
 {
     kvmd_request_t req;
     kvmd_response_t resp;
-    char *body = c->request + c->head_len;
+    char *body = c->big ? page : c->request + c->head_len;
     size_t length;
     char const *auth = header_value(c, "Authorization", &length);
+    bool manage = strncmp(c->api_path, MANAGE_PATH, sizeof(MANAGE_PATH) - 1) == 0;
 
     body[c->content_length] = 0;
     memset(&req, 0, sizeof(req));
@@ -1295,14 +1461,70 @@ static bool api_dispatch(http_conn_t *c)
     memset(&resp, 0, sizeof(resp));
     resp.json = c->small;
     resp.size = sizeof(c->small) - 320;     // the head goes after the body
-    kvmd_api_handle(&req, &resp);
+
+    if (manage) {
+        // its answers can be long (the settings, a file of them, the log):
+        // they go out of page[], unless that is where the request's body is
+        if (!c->big) {
+            if (page_owner && (page_owner != c)) {
+                size_t n = kvmd_api_error(c->small, resp.size, "UnavailableError", "the board is busy with "
+                    "another answer; try again");
+
+                return api_answer(c, 503, n, "Retry-After: 1\r\n");
+            }
+            page_owner = c;
+            resp.json = page;
+            resp.size = sizeof(page);
+        }
+        manage_api_handle(&req, &resp);
+    } else {
+        kvmd_api_handle(&req, &resp);
+    }
 
     if (resp.deferred) {
+        // the answer will be a short one, out of small[]
+        if (page_owner == c)
+            page_owner = NULL;
         c->wait_id = req.wait_id;
         c->phase = CONN_API_WAIT;
         return true;
     }
-    return api_answer(c, resp.status, resp.len, resp.extra_head[0] ? resp.extra_head : NULL);
+    return respond_typed(c, resp.status, resp.type ? resp.type : "application/json", resp.json, resp.len,
+        resp.extra_head[0] ? resp.extra_head : NULL);
+}
+
+/**
+ * a firmware over the management api: the key in place of the page's token
+ */
+static bool api_upload_begin(http_conn_t *c, char const *method)
+{
+    kvmd_request_t req;
+    int auth;
+
+    c->json = true;
+    memset(&req, 0, sizeof(req));
+    req.header = api_header;
+    req.ctx = c;
+    req.remote_ip = ip_addr_get_ip4_u32(&c->pcb->remote_ip);
+
+    if (web_auth_locked_out(req.remote_ip))
+        return respond_after_body(c, 403, "Not taken", "too many wrong keys; try again in 30 s", NULL);
+    auth = manage_authenticate(&req);
+    if (auth == -2)
+        return respond_after_body(c, 503, "Not taken", "network management is off on the board", NULL);
+    if (auth != 1) {
+        if (auth < 0)
+            web_auth_result(req.remote_ip, false);
+        return respond_after_body(c, (auth < 0) ? 403 : 401, "Not taken",
+            (auth < 0) ? "wrong api key" : "the api key is required (X-Ninepin-Key)", NULL);
+    }
+    web_auth_result(req.remote_ip, true);
+    if (strcmp(method, "POST") != 0)
+        return respond_after_body(c, 405, "Not taken", "POST the firmware file", NULL);
+    if (!c->content_length)
+        return respond_message(c, 411, "Not taken", "send the file with a Content-Length", NULL);
+    ahprintf("[web] firmware over the management api\n");
+    return upload_start(c);
 }
 
 static bool api_begin(http_conn_t *c, char const *method, char const *path, char const *query)
@@ -1310,8 +1532,23 @@ static bool api_begin(http_conn_t *c, char const *method, char const *path, char
     c->api_method = method;
     c->api_path = path;
     c->api_query = query;
-    if (c->content_length > HTTP_REQUEST_MAX - c->head_len)
-        return respond_after_body(c, 413, "Too big", "That request body is too large.", NULL);
+    if (strcmp(path, MANAGE_PATH "update/upload") == 0)
+        return api_upload_begin(c, method);
+    if (c->content_length > HTTP_REQUEST_MAX - c->head_len) {
+        // a settings file is more than the request buffer holds
+        if (strcmp(path, MANAGE_PATH "config") != 0 || (c->content_length >= sizeof(page))) {
+            c->json = true;
+            return respond_after_body(c, 413, "Too big", "that request body is too large", NULL);
+        }
+        if (page_owner && (page_owner != c)) {
+            c->json = true;
+            return respond_after_body(c, 503, "Busy", "the board is busy with another answer; try again",
+                "Retry-After: 1\r\n");
+        }
+        page_owner = c;
+        c->big = true;
+        c->big_len = 0;
+    }
     if (!c->content_length)
         return api_dispatch(c);
     c->phase = CONN_API;
@@ -1360,8 +1597,17 @@ static bool request_authorised(http_conn_t const *c)
  */
 static bool form_begin(http_conn_t *c, form_kind_t form)
 {
-    if (c->content_length > HTTP_REQUEST_MAX - c->head_len)
-        return respond_after_body(c, 413, "Too big", "That is more than the board takes at once.", NULL);
+    if (c->content_length > HTTP_REQUEST_MAX - c->head_len) {
+        // a settings file is more than the request buffer holds
+        if ((form != FORM_CONFIG_RESTORE) || (c->content_length >= sizeof(page)))
+            return respond_after_body(c, 413, "Too big", "That is more than the board takes at once.", NULL);
+        if (page_owner && (page_owner != c))
+            return respond_after_body(c, 503, "Busy", "Another page is on its way out; try again in a moment.",
+                "Retry-After: 1\r\n");
+        page_owner = c;
+        c->big = true;
+        c->big_len = 0;
+    }
     c->form = form;
     c->phase = CONN_FORM;
     return true;
@@ -1477,6 +1723,14 @@ static bool handle_head(http_conn_t *c)
         return form_begin(c, FORM_UPDATE_CHECK);
     if (strcmp(target, "/update-install") == 0)
         return form_begin(c, FORM_UPDATE_INSTALL);
+    if (strcmp(target, "/manage") == 0)
+        return form_begin(c, FORM_MANAGE);
+    if (strcmp(target, "/config-file") == 0)
+        return form_begin(c, FORM_CONFIG_FILE);
+    if (strcmp(target, "/config-restore") == 0)
+        return form_begin(c, FORM_CONFIG_RESTORE);
+    if (strcmp(target, "/reset") == 0)
+        return form_begin(c, FORM_RESET);
 
     if (strcmp(target, "/update") == 0) {
         if (!has_length)
@@ -1508,18 +1762,28 @@ static bool feed_body(http_conn_t *c, uint8_t const *data, size_t len)
 
     switch (c->phase) {
         case CONN_API:
-            if (len)
-                memmove(c->request + c->request_len, data, len);
-            c->request_len += len;
+            if (c->big) {
+                memcpy(page + c->big_len, data, len);
+                c->big_len += len;
+            } else {
+                if (len)
+                    memmove(c->request + c->request_len, data, len);
+                c->request_len += len;
+            }
             if (c->body_seen >= c->content_length)
                 return api_dispatch(c);
             return true;
 
         case CONN_FORM:
-            // the head's leftovers are already in place: memmove
-            if (len)
-                memmove(c->request + c->request_len, data, len);
-            c->request_len += len;
+            if (c->big) {
+                memcpy(page + c->big_len, data, len);
+                c->big_len += len;
+            } else {
+                // the head's leftovers are already in place: memmove
+                if (len)
+                    memmove(c->request + c->request_len, data, len);
+                c->request_len += len;
+            }
             if (c->body_seen >= c->content_length)
                 return handle_form(c);
             return true;
@@ -1778,6 +2042,8 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err)
     c->content_length = 0;
     c->body_seen = 0;
     c->request[0] = 0;
+    c->big = false;
+    c->json = false;
 
     tcp_arg(pcb, c);
     tcp_recv(pcb, on_recv);

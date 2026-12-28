@@ -95,6 +95,40 @@ void kvmd_api_handle(kvmd_request_t const *req, kvmd_response_t *resp)
     resp->len = 0;
 }
 
+// ---------------- the management api (manage.c, settings_text.c) is under test: what it stands on
+#include <setjmp.h>
+#include "manage.h"
+#include "profile_text.h"
+size_t kvmd_api_error(char *out, size_t size, char const *error, char const *message)
+{
+    int n = snprintf(out, size, "{\"ok\": false, \"result\": {\"error\": \"%s\", \"error_msg\": \"%s\"}}", error, message);
+    return (n > 0 && (size_t)n < size) ? (size_t)n : 0;
+}
+static settings_t stored; static int stores, saves; static bool stored_keep;
+bool settings_save(settings_t const *s) { current = *s; saves++; return true; }
+bool wifi_store(settings_t *s, bool keep, char *result, size_t size, char const *what)
+{
+    stored = *s; current = *s; stores++; stored_keep = keep;
+    snprintf(result, size, "%sstored", what ? what : "");
+    return true;
+}
+static int keeps; static bool kept;
+void wifi_page_keep(bool keep) { keeps++; kept = keep; }
+char const *wifi_trial_result(void) { return ""; }
+char const *settings_source(void) { return "flash"; }
+char const *reset_info_reason(void) { return "power \"on\""; }
+uint32_t amiga_keyboard_missed_handshakes(void) { return 7; }
+bool disp_present(void) { return true; }
+void disp_health(uint32_t *done, uint32_t *failed) { *done = 1234; *failed = 2; }
+static int bt_forgets;
+void bt_hid_forget_all(void) { bt_forgets++; }
+bool ota_busy(void) { return false; }
+bool ota_previous_available(void) { return true; }
+void pico_get_unique_board_id_string(char *out, unsigned size) { snprintf(out, size, "E66118604B5F64F6"); }
+size_t usb_device_console_history(char *out, size_t size) { return (size_t)snprintf(out, size, "[boot] one\n[wifi] two \"x\"\n"); }
+static jmp_buf rebooted; static int reboots;
+void watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms) { (void)pc; (void)sp; (void)delay_ms; reboots++; longjmp(rebooted, 1); }
+
 // ota.c is not linked into this test
 size_t ota_space(void) { return SIZE_MAX; }
 bool ota_hold_window(void) { return false; }
@@ -287,6 +321,59 @@ static void type_text(char const *tok, bool enter, char const *text, int status,
         n += (size_t)snprintf(b + n, sizeof(b) - n, "--xYz\r\nContent-Disposition: form-data; name=\"enter\"\r\n\r\n1\r\n");
     snprintf(b + n, sizeof(b) - n, "--xYz--\r\n");
     snprintf(r, sizeof(r), "POST /type HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=xYz\r\n"
+        "Content-Length: %zu\r\n\r\n%s", strlen(b), b);
+    request(r, 53, status, must);
+}
+
+// a call of the management api; the main loop does what it asked for, and then it is answered
+static struct tcp_pcb *api_send(char const *method, char const *path, char const *head, char const *body)
+{
+    static char r[24000];
+    struct tcp_pcb *p = conn_new();
+    size_t n = (size_t)snprintf(r, sizeof(r), "%s /api/ninepin/%s HTTP/1.1\r\n%s", method, path, head ? head : "");
+
+    if (body)
+        n += (size_t)snprintf(r + n, sizeof(r) - n, "Content-Length: %zu\r\n\r\n%s", strlen(body), body);
+    else
+        n += (size_t)snprintf(r + n, sizeof(r) - n, "\r\n");
+    assert(n < sizeof(r));
+    deliver(p, r, n, 1460);
+    if (!p->closed && !p->aborted) {
+        manage_task();
+        while (p->sent && !p->closed && !p->aborted && p->sndbuf < 2920) { p->sndbuf = 2920; p->sent(p->arg, p, 0); }
+    }
+    return p;
+}
+
+static void api(char const *method, char const *path, char const *head, char const *body, int status, char const *must)
+{
+    struct tcp_pcb *p = api_send(method, path, head, body);
+
+    check_response(p, status, must);
+    memcpy(last_out, p->out, p->out_len + 1);
+    // every answer of the api is json, bar the three that are text
+    if (!strstr(p->out, "Content-Type: text/plain"))
+        assert(strstr(p->out, "Content-Type: application/json") && strstr(p->out, status < 400 ? "{\"ok\": true" : "{\"ok\": false"));
+}
+
+static void api_quiet(char const *method, char const *path, char const *head)
+{
+    api_send(method, path, head, NULL);
+}
+
+// a settings file through the page's multipart form
+static void config_restore(char const *tok, bool identity, bool keep, char const *file, int status, char const *must)
+{
+    static char r[4096], b[3000];
+    size_t n = (size_t)snprintf(b, sizeof(b), "--xYz\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\n%s\r\n", tok);
+    n += (size_t)snprintf(b + n, sizeof(b) - n, "--xYz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+        "Content-Type: text/plain\r\n\r\n%s\r\n", *file ? "s.txt" : "", file);
+    if (identity)
+        n += (size_t)snprintf(b + n, sizeof(b) - n, "--xYz\r\nContent-Disposition: form-data; name=\"identity\"\r\n\r\n1\r\n");
+    if (keep)
+        n += (size_t)snprintf(b + n, sizeof(b) - n, "--xYz\r\nContent-Disposition: form-data; name=\"keep\"\r\n\r\n1\r\n");
+    snprintf(b + n, sizeof(b) - n, "--xYz--\r\n");
+    snprintf(r, sizeof(r), "POST /config-restore HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=xYz\r\n"
         "Content-Length: %zu\r\n\r\n%s", strlen(b), b);
     request(r, 53, status, must);
 }
@@ -908,6 +995,321 @@ int main(void)
         }
         // no length
         request("POST /update HTTP/1.1\r\n\r\n", 1000, 411, NULL);
+    }
+
+    // ---------------- the management api
+    printf("management api\n");
+    {
+        static char big[20000], r[24000];
+        char const *KEY = "X-Ninepin-Key: abcdefgh23456789\r\n";
+        size_t n;
+
+        join_mode = 1;
+        settings_defaults(&current);
+        current.wifi_mode = SETTINGS_WIFI_JOIN;
+        strcpy(current.wifi_ssid, "a<b>\"c");
+        strcpy(current.device_name, "ninepint");
+        strcpy(current.page_password, "d37qtsp979");
+        assert(profiles_clear());
+
+        // off: nothing answers, key or no key
+        api("GET", "status", KEY, NULL, 503, "network management is off");
+        current.net_manage = 1;
+        api("GET", "status", KEY, NULL, 503, "network management is off");     // no key made yet
+        strcpy(current.api_key, "abcdefgh23456789");
+        api("GET", "status", NULL, NULL, 401, "api key is required");
+        api("GET", "status", "X-Ninepin-Key: abcdefgh2345678\r\n", NULL, 403, "wrong api key");
+        api("GET", "status", "X-Ninepin-Key: abcdefgh23456789x\r\n", NULL, 403, "wrong api key");
+        api("GET", "status", "Authorization: Bearer abcdefgh23456789\r\n", NULL, 200, "\"amiga_unacked\": 7");
+        api("GET", "status", KEY, NULL, 200, "\"started_by\": \"power \\\"on\\\"\"");
+        assert(strstr(last_out, "\"display\": {\"found\": true, \"transfers\": 1234, \"failed\": 2}"));
+        assert(strstr(last_out, "\"serial\": \"E66118604B5F64F6\"") && strstr(last_out, "\"name\": \"ninepin-64f6\""));
+        assert(!strstr(last_out, "abcdefgh23456789") && !strstr(last_out, "d37qtsp979"));
+        // the page password is not the key, and the access point has no management
+        api("GET", "status", "X-KVMD-Passwd: d37qtsp979\r\n", NULL, 401, NULL);
+        current.wifi_mode = SETTINGS_WIFI_AP;
+        api("GET", "status", KEY, NULL, 503, NULL);
+        current.wifi_mode = SETTINGS_WIFI_JOIN;
+        api("GET", "nothing", KEY, NULL, 404, NULL);
+        api("DELETE", "status", KEY, NULL, 405, NULL);
+
+        // the log, as text
+        api("GET", "log", KEY, NULL, 200, "[wifi] two \"x\"\n");
+        assert(strstr(last_out, "Content-Type: text/plain"));
+
+        // the settings by name
+        api("GET", "settings", KEY, NULL, 200, "\"mode\": \"amiga\"");
+        assert(strstr(last_out, "\"wifi_ssid\": \"a<b>\\\"c\"") && strstr(last_out, "\"device_name\": \"ninepint\""));
+        assert(strstr(last_out, "\"wifi_password_set\": false") && strstr(last_out, "\"net_manage\": \"on\""));
+        assert(strstr(last_out, "\"combo\": [], \"kb_remap\": [], \"ak_remap\": []"));
+        assert(!strstr(last_out, "abcdefgh23456789") && !strstr(last_out, "d37qtsp979"));
+
+        stores = 0;
+        api("POST", "settings", KEY, "mode=c64&amiga_port1=cd32+pad&pad_autofire=20%20a%20second&mouse_speed=3", 200, "stored");
+        assert(stores == 1 && stored.mode == SETTINGS_MODE_C64 && stored.amiga_port[0] == SETTINGS_AMIGA_PORT_CD32);
+        assert(stored.pad_autofire == SETTINGS_PAD_AUTOFIRE_20 && stored.mouse_speed == 3 && !stored_keep);
+        assert(stored.net_manage == 1 && !strcmp(stored.api_key, "abcdefgh23456789"));
+        api("POST", "settings", KEY, "mode=amiga", 200, "stored");
+        api("POST", "settings", KEY, "mode=amigaa", 400, "mode: no such value");
+        api("POST", "settings", KEY, "mode=9", 400, "mode: no such value");
+        api("POST", "settings", KEY, "moode=amiga", 400, "moode: no such setting");
+        api("POST", "settings", KEY, "", 400, NULL);
+        api("POST", "settings", KEY, "net_manage=off", 400, "on the board or its page only");
+        api("POST", "settings", KEY, "api_key=aaaaaaaaaaaaaaaa", 400, "on the board or its page only");
+        // a BOOT press for updates is switched off at the board only; on is anyone's
+        api("POST", "settings", KEY, "ota_needs_boot=no", 400, "switched off on the board or its page only");
+        current.ota_needs_boot = 0;
+        api("POST", "settings", KEY, "ota_needs_boot=yes", 200, NULL);
+        assert(stored.ota_needs_boot == 1);
+        assert(stores == 3);
+
+        // a network: tried unless told to keep it
+        api("POST", "settings", KEY, "wifi_ssid=home+net&wifi_password=12345678&wifi_mode=join+network", 200, NULL);
+        assert(!strcmp(stored.wifi_ssid, "home net") && !strcmp(stored.wifi_password, "12345678") && !stored_keep);
+        api("POST", "settings?keep=1", KEY, "wifi_ssid=far&wifi_password=", 200, NULL);
+        assert(!strcmp(stored.wifi_ssid, "far") && !stored.wifi_password[0] && stored_keep);
+        api("POST", "settings", KEY, "wifi_password=short", 400, "8 to 63");
+        api("POST", "settings", KEY, "device_name=Nine-Pin", 200, NULL);
+        assert(!strcmp(stored.device_name, "nine-pin"));
+        api("POST", "settings", KEY, "device_name=-x", 400, "device name");
+        api("GET", "settings", KEY, NULL, 200, "\"wifi_password_set\": false");
+        assert(!strstr(last_out, "12345678"));
+
+        // the page password can be set, never read
+        api("POST", "settings", KEY, "page_password=longenough1&page_password_asked=no", 200, NULL);
+        assert(!strcmp(stored.page_password, "longenough1") && stored.page_open == 1);
+        api("POST", "settings", KEY, "page_password=short", 400, NULL);
+        api("POST", "settings", KEY, "page_password_asked=yes", 200, NULL);
+        assert(stored.page_open == 0 && !strcmp(stored.page_password, "longenough1"));
+
+        // combos, remaps, the type text layouts
+        api("POST", "settings", KEY, "combo=l1+fire1&combo=r2+down+fire1+auto+key%3Dspace&kb_remap=capslock+0x63"
+            "&kb_remap=f12+off&ak_remap=0x5f+f11&type_text=on&type_layout_c64=German", 200, NULL);
+        assert(stored.pad_combo[0].button == 5 && stored.pad_combo[0].outputs == 0x10);
+        assert(stored.pad_combo[1].button == 8 && stored.pad_combo[1].key == 0x2c && stored.pad_combo[1].outputs == 0x92);
+        assert(!stored.pad_combo[2].button);
+        assert(stored.kb_remap[0].source == 0x39 && stored.kb_remap[0].target == 0x63);
+        assert(stored.kb_remap[1].source == 0x45 && stored.kb_remap[1].target == 0xff && !stored.kb_remap[2].source);
+        assert(stored.ak_remap[0].source == 0x60 && stored.ak_remap[0].target == 0x44);
+        assert(settings_type_enabled(&stored) && settings_type_layout(&stored, SETTINGS_MODE_C64) == 3);
+        api("GET", "settings", KEY, NULL, 200, "\"combo\": [\"l1 fire1\", \"r2 down fire1 auto key=space\"]");
+        assert(strstr(last_out, "\"kb_remap\": [\"capslock 0x63\", \"f12 off\"], \"ak_remap\": [\"0x5f f11\"]"));
+        assert(strstr(last_out, "\"type_text\": \"on\"") && strstr(last_out, "\"type_layout_c64\": \"German\""));
+        api("POST", "settings", KEY, "combo=none&kb_remap=none", 200, NULL);
+        assert(!stored.pad_combo[0].button && !stored.kb_remap[0].source && stored.ak_remap[0].source == 0x60);
+        api("POST", "settings", KEY, "combo=l9+fire1", 400, "combo");
+        api("POST", "settings", KEY, "kb_remap=capslock", 400, "kb_remap");
+        api("POST", "settings", KEY, "combo=l1&combo=l2&combo=r1&combo=r2&combo=l3&combo=r3&combo=home", 400, "more combos");
+
+        // pad profiles
+        api("GET", "profiles", KEY, NULL, 200, "\"profiles\": [");
+        api("POST", "profiles", KEY, "ninepin-ux pad profile\nname=api one\nmachine=c64\ncombo=r1 down fire1\n", 200, "profile api one stored");
+        assert(profiles_find("api one") >= 0);
+        api("POST", "profiles", KEY, "name=nohead\n", 400, "not a pad profile");
+        api("GET", "profiles", KEY, NULL, 200, "{\"name\": \"api one\", \"machine\": \"c64\", \"loaded\": false}");
+        api("GET", "profiles/api%20one", KEY, NULL, 200, "name=api one\nmachine=c64\n");
+        assert(strstr(last_out, "combo=r1 down fire1\n") && strstr(last_out, "Content-Type: text/plain"));
+        api("POST", "profiles/api%20one/load", KEY, NULL, 200, "profile api one loaded, stored");
+        assert(stored.pad_combo[0].button == 6 && stored.pad_profile == profiles_find("api one") + 1);
+        api("GET", "profiles", KEY, NULL, 200, "\"loaded\": true");
+        api("GET", "profiles/nobody", KEY, NULL, 404, NULL);
+        api("POST", "profiles/nobody/load", KEY, NULL, 404, NULL);
+        api("DELETE", "profiles/api%20one", KEY, NULL, 200, "profile api one deleted, stored");
+        assert(profiles_find("api one") < 0 && stored.pad_profile == 0);
+        api("DELETE", "profiles/api%20one", KEY, NULL, 404, NULL);
+
+        // the whole board as a file, out and in again
+        api("POST", "settings", KEY, "combo=l1+fire1&kb_remap=capslock+0x63&mode=amiga", 200, NULL);
+        api("POST", "profiles", KEY, "ninepin-ux pad profile\nname=keep me\ncombo=l2 key=space\n", 200, NULL);
+        api("GET", "config", KEY, NULL, 200, "ninepin-ux settings\n# ninepin-64f6, firmware dev\n");
+        assert(strstr(last_out, "\nmode=amiga\n") && strstr(last_out, "\ndevice_name=nine-pin\nwifi_ssid=far\n"));
+        assert(strstr(last_out, "\ncombo=l1 fire1\nkb_remap=capslock 0x63\nak_remap=0x5f f11\n"));
+        assert(strstr(last_out, "\n\nninepin-ux pad profile\nname=keep me\n") && strstr(last_out, "page_password_asked=yes\n"));
+        assert(!strstr(last_out, "longenough1") && !strstr(last_out, "abcdefgh23456789") && !strstr(last_out, "api_key"));
+        snprintf(big, sizeof(big), "%s", strstr(last_out, "\r\n\r\n") + 4);
+
+        // changed on the board, then the file brings it back; the name and the network stay
+        settings_defaults(&current);
+        current.wifi_mode = SETTINGS_WIFI_JOIN; current.net_manage = 1; current.ota_needs_boot = 1;
+        strcpy(current.api_key, "abcdefgh23456789"); strcpy(current.device_name, "other"); strcpy(current.wifi_ssid, "here");
+        assert(profiles_remove((unsigned)profiles_find("keep me")));
+        stores = 0;
+        api("POST", "config", KEY, big, 200, "stored; 1 profile; ");
+        assert(stores == 1 && stored.pad_combo[0].button == 5 && stored.kb_remap[0].source == 0x39 && stored.ak_remap[0].source == 0x60);
+        assert(!strcmp(stored.device_name, "other") && !strcmp(stored.wifi_ssid, "here") && profiles_find("keep me") >= 0);
+        assert(settings_type_layout(&stored, SETTINGS_MODE_C64) == 3 && !settings_type_enabled(&stored));
+        api("POST", "config?identity=1&keep=1", KEY, big, 200, "stored; 1 profile");
+        assert(!strcmp(stored.device_name, "nine-pin") && !strcmp(stored.wifi_ssid, "far") && stored_keep);
+        // the switches a file never moves
+        api("POST", "config", KEY, "ninepin-ux settings\nnet_control=on\nota_needs_boot=no\nnet_manage=off\nmode=usb\n", 200, "3 lines left to the board");
+        assert(stored.mode == SETTINGS_MODE_USB && !stored.net_control && stored.ota_needs_boot && stored.net_manage);
+        api("POST", "config", KEY, "mode=usb\n", 400, "not a settings file");
+        api("POST", "config", KEY, "ninepin-ux settings\nmode=usb\nmodem=1\n", 400, "Line 3: modem: no such setting.");
+        api("POST", "config", KEY, "ninepin-ux settings\nninepin-ux pad profile\nname=a\nninepin-ux pad profile\nname=a\n", 400, "there twice");
+
+        // one too big for the request buffer goes through the page buffer: a board full of profiles
+        n = (size_t)snprintf(big, sizeof(big), "ninepin-ux settings\r\nmode=c64\r\n");
+        for (unsigned i = 0; i < 31; i++)
+            n += (size_t)snprintf(big + n, sizeof(big) - n, "\r\nninepin-ux pad profile\r\nname=bulk %u\r\nmachine=amiga\r\n"
+                "directions=dpad\r\ntriangle=autofire\r\nautofire=15\r\ncombo=l1 up down left right fire1 fire2 fire3 auto key=backspace\r\n"
+                "combo=r1 fire2 key=f10\r\ncombo=l2 fire3\r\ncombo=r2 key=enter\r\ncombo=home key=esc\r\ncombo=touchpad auto fire1\r\n", i);
+        assert(n > 6000);
+        api("POST", "config", KEY, big, 200, "stored; 31 profiles");
+        assert(profiles_count() == 32 && stored.mode == SETTINGS_MODE_C64 && profiles_get((unsigned)profiles_find("bulk 30"))->combo[5].button == 14);
+        api("GET", "config", KEY, NULL, 200, "name=bulk 30\n");
+        api("GET", "profiles", KEY, NULL, 200, "\"free\": 0");
+        api("POST", "profiles", KEY, "ninepin-ux pad profile\nname=one more\n", 409, "every pad profile slot");
+        api("POST", "config", KEY, "ninepin-ux settings\nninepin-ux pad profile\nname=one more\n", 409, "do not all fit");
+        // and the page still fits with every slot taken
+        current.page_open = 1;
+        request("GET / HTTP/1.1\r\n\r\n", 1000, 200, "Network management");
+        current.page_open = 0;
+        snprintf(r, sizeof(r), "POST /api/ninepin/config HTTP/1.1\r\n%sContent-Length: 40000\r\n\r\n", KEY);
+        {
+            struct tcp_pcb *p = conn_new();
+            char *all = calloc(1, strlen(r) + 40000);
+            memcpy(all, r, strlen(r)); memset(all + strlen(r), 'x', 40000);
+            deliver(p, all, strlen(r) + 40000, 1460);
+            check_response(p, 413, "too large");
+            free(all);
+        }
+
+        // the self-test, bluetooth, updates
+        api("GET", "selftest", KEY, NULL, 200, "\"running\": false");
+        selftests = 0;
+        api("POST", "selftest", KEY, NULL, 400, "sure=1");
+        api("POST", "selftest?sure=1", KEY, NULL, 200, NULL);
+        assert(selftests == 1);
+        pair_windows = 0; bt_forgets = 0;
+        api("POST", "bt/pair", KEY, NULL, 200, "2 minutes");
+        api("POST", "bt/forget", KEY, NULL, 400, "sure=1");
+        api("POST", "bt/forget?sure=1", KEY, NULL, 200, "forgotten");
+        assert(pair_windows == 1 && bt_forgets == 1);
+        api("GET", "update", KEY, NULL, 200, "\"firmware\": \"dev\"");
+        assert(strstr(last_out, "\"needs_boot\": true"));
+        net_checks = 0;
+        api("POST", "update/check", KEY, NULL, 200, NULL);
+        assert(net_checks == 1);
+
+        // a firmware over the api: the key lets it in, the update side decides the rest
+        {
+            size_t file_len = 300000;
+            uint8_t *file = malloc(file_len), *all;
+            struct tcp_pcb *p;
+            size_t rl;
+
+            for (size_t i = 0; i < file_len; i++) file[i] = (uint8_t)(rand() & 0xff);
+            free(received); received = malloc(file_len + 100);
+            for (int pass = 0; pass < 3; pass++) {
+                rl = (size_t)snprintf(r, sizeof(r), "POST /api/ninepin/update/upload HTTP/1.1\r\n%sContent-Length: %zu\r\n\r\n",
+                    (pass == 0) ? KEY : (pass == 1) ? "" : "X-Ninepin-Key: wrongwrongwrong12\r\n", file_len);
+                all = malloc(rl + file_len);
+                memcpy(all, r, rl); memcpy(all + rl, file, file_len);
+                received_len = 0; finishes = 0;
+                p = conn_new();
+                deliver(p, all, rl + file_len, 1460);
+                if (pass == 0) {
+                    check_response(p, 200, "{\"ok\": true, \"result\": {\"note\": \"got 300000 bytes\"}}");
+                    assert(received_len == file_len && !memcmp(received, file, file_len) && finishes == 1);
+                } else {
+                    check_response(p, (pass == 1) ? 401 : 403, "\"ok\": false");
+                    assert(!received_len && !finishes);
+                }
+                assert(strstr(p->out, "Content-Type: application/json"));
+                free(all);
+            }
+            free(file);
+        }
+
+        // the settings as new: the way in stays
+        strcpy(current.device_name, "ninepint"); strcpy(current.wifi_ssid, "home"); strcpy(current.wifi_password, "12345678");
+        strcpy(current.page_password, "d37qtsp979"); current.mode = SETTINGS_MODE_C64; current.pad_swap = 1;
+        api("POST", "reset-settings", KEY, NULL, 400, "sure=1");
+        api("POST", "reset-settings?sure=1", KEY, NULL, 200, "settings reset");
+        assert(stored.mode == SETTINGS_MODE_AMIGA && !stored.pad_swap && !profiles_count() && stored_keep);
+        assert(!strcmp(stored.device_name, "ninepint") && !strcmp(stored.wifi_ssid, "home") && !strcmp(stored.wifi_password, "12345678"));
+        assert(stored.wifi_mode == SETTINGS_WIFI_JOIN && stored.net_manage && !strcmp(stored.api_key, "abcdefgh23456789"));
+        assert(!strcmp(stored.page_password, "d37qtsp979"));
+        api("GET", "status", KEY, NULL, 200, "\"last_request\": \"settings reset\"");
+
+        // the page's own forms for the same
+        current.page_open = 1;
+        request("GET / HTTP/1.1\r\n\r\n", 1000, 200, "<code>abcdefgh23456789</code>");
+        assert(strstr(last_out, "action=/config-restore") && strstr(last_out, "name=wifi_keep"));
+        snprintf(req, sizeof(req), "t=%s&manage=0", token);
+        post("/manage", NULL, req, 303, "Location: /?saved=manage#manage");
+        manage_task();
+        assert(!current.net_manage && !strcmp(current.api_key, "abcdefgh23456789"));
+        api("GET", "status", KEY, NULL, 503, NULL);
+        snprintf(req, sizeof(req), "t=%s&manage=1", token);
+        post("/manage", NULL, req, 303, NULL);
+        manage_task();
+        assert(current.net_manage);
+        snprintf(req, sizeof(req), "t=%s&manage=1&newkey=1", token);
+        post("/manage", NULL, req, 303, NULL);
+        manage_task();
+        assert(strcmp(current.api_key, "abcdefgh23456789") && strlen(current.api_key) == 16);
+        api("GET", "status", KEY, NULL, 403, NULL);
+        strcpy(current.api_key, "abcdefgh23456789");
+        post("/manage", NULL, "t=nope&manage=0", 400, NULL);
+        request("GET /?saved=manage HTTP/1.1\r\n\r\n", 1000, 200, "<b>new api key stored</b>");
+
+        snprintf(req, sizeof(req), "t=%s", token);
+        post("/config-file", NULL, req, 200, "ninepin-ux settings\n");
+        assert(strstr(last_out, "Content-Disposition: attachment; filename=\"ninepin-64f6-settings.txt\""));
+        config_restore(token, true, false, "ninepin-ux settings\nmode=c64\ndevice_name=fromfile\n", 303, "Location: /?saved=config#config");
+        manage_task();
+        assert(stored.mode == SETTINGS_MODE_C64 && !strcmp(stored.device_name, "fromfile") && !stored_keep);
+        config_restore(token, false, true, "ninepin-ux settings\nmode=usb\ndevice_name=again\n", 303, NULL);
+        manage_task();
+        assert(stored.mode == SETTINGS_MODE_USB && !strcmp(stored.device_name, "fromfile") && stored_keep);
+        config_restore(token, false, false, "ninepin-ux settings\nmode=nope\n", 400, "Line 2: mode: no such value.");
+        config_restore("nope", false, false, "ninepin-ux settings\nmode=c64\n", 400, "out of date");
+        config_restore(token, false, false, "", 400, "Choose a settings file");
+
+        // a new network from the page: on trial unless ticked
+        keeps = 0;
+        snprintf(req, sizeof(req), "t=%s&wifi_mode=2&wifi_ssid=n1&wifi_password=12345678", token);
+        post("/settings", NULL, req, 200, "If it cannot join within 30 s it comes back as it was.");
+        assert(keeps == 1 && !kept);
+        snprintf(req, sizeof(req), "t=%s&wifi_mode=2&wifi_ssid=n2&wifi_password=12345678&wifi_keep=1", token);
+        post("/settings", NULL, req, 200, "Find it again");
+        assert(keeps == 2 && kept && !strstr(last_out, "within 30 s"));
+
+        snprintf(req, sizeof(req), "t=%s&kind=settings", token);
+        post("/reset", NULL, req, 400, "Tick the box");
+        snprintf(req, sizeof(req), "t=%s&kind=settings&sure=1", token);
+        post("/reset", NULL, req, 303, NULL);
+        manage_task();
+        assert(stored.mode == SETTINGS_MODE_AMIGA && stored.net_manage);
+        current.page_open = 0;
+
+        // too many wrong keys from one address: it has to wait
+        for (int i = 0; i < 12; i++)
+            api_quiet("GET", "status", "X-Ninepin-Key: wrongwrongwrong12\r\n");
+        api("GET", "status", KEY, NULL, 403, "too many wrong keys");
+        fake_now_us += 31u * 1000000u;
+        api("GET", "status", KEY, NULL, 200, NULL);
+
+        // a restart answers first, then goes
+        reboots = 0;
+        api("POST", "restart", KEY, NULL, 200, "restarting");
+        manage_task();
+        assert(!reboots);
+        fake_now_us += 800000;
+        if (!setjmp(rebooted))
+            manage_task();
+        assert(reboots == 1);
+
+        // the factory's: the answer, then everything goes, the key with it
+        stores = 0; bt_forgets = 0;
+        api("POST", "factory-defaults?sure=1", KEY, NULL, 200, "factory defaults");
+        assert(stores == 0);
+        fake_now_us += 800000;
+        manage_task();
+        assert(stores == 1 && !stored.net_manage && !stored.api_key[0] && !stored.wifi_ssid[0] && !stored.device_name[0]);
+        assert(stored.wifi_mode == SETTINGS_WIFI_OFF && bt_forgets == 1);
+        api("GET", "status", KEY, NULL, 503, NULL);
     }
     printf("all passed\n");
     return 0;

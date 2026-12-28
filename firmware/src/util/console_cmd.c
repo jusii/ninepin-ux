@@ -35,6 +35,7 @@
 #include "util/reset_info.h"
 #include "net_update.h"
 #ifdef HAS_WIFI
+#include "manage.h"
 #include "wifi.h"
 #endif
 #include "lag.h"
@@ -90,6 +91,7 @@ static void cmd_hang(char const *arg);
 static void cmd_wifi(char const *arg);
 static void cmd_ota(char const *arg);
 static void cmd_selftest(char const *arg);
+static void cmd_api(char const *arg);
 
 typedef struct {
     char const *name;
@@ -109,6 +111,7 @@ static const console_cmd_t commands[] = {
     { "bt",       cmd_bt,       "bt [pair|forget]: bluetooth state, bonds; open pairing 2 min; forget all bonds" },
     { "pads",     cmd_pads,     "pads, players and what goes out" },
     { "wifi",     cmd_wifi,     "wifi [off|ap|join <ssid> [password]]: wi-fi state, page password; set the mode" },
+    { "api",      cmd_api,      "api [on|off|new]: network management, its key; switch it; a new key" },
     { "ota",      cmd_ota,      "ota [previous|check|install]: firmware slots and updates; the previous firmware; the latest release" },
     { "hang",     cmd_hang,     "stop the main loop (tests the watchdog)" },
     { "selftest", cmd_selftest, "selftest go: the board tests itself; selftest: the last report" },
@@ -329,6 +332,32 @@ static void cmd_wifi(char const *arg)
 #else
     (void)arg;
     ahprintf("wifi: not in this build\n");
+#endif
+}
+
+static void cmd_api(char const *arg)
+{
+#ifdef HAS_WIFI
+    settings_t settings = *settings_get();
+
+    if (strcmp(arg, "new") == 0) {
+        ahprintf(manage_key_new() ? "new key stored\n" : "could not store a new key\n");
+    } else if ((strcmp(arg, "on") == 0) || (strcmp(arg, "off") == 0)) {
+        settings.net_manage = (arg[1] == 'n') ? 1 : 0;
+        ahprintf(settings_save(&settings) ? "stored\n" : "could not store the settings\n");
+        // the key shows once the main loop has made it
+        return;
+    } else if (*arg) {
+        ahprintf("api [on|off|new]\n");
+        return;
+    }
+    ahprintf("network management: %s, key %s\n", settings_get()->net_manage ? "on" : "off",
+        settings_get()->api_key[0] ? settings_get()->api_key : "(none yet)");
+    if (manage_result()[0])
+        ahprintf("last request: %s\n", manage_result());
+#else
+    (void)arg;
+    ahprintf("api: not in this build\n");
 #endif
 }
 

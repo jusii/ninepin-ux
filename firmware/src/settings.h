@@ -178,6 +178,7 @@ enum settings_display {
 #define SETTINGS_WIFI_PASSWORD_LEN  64  // 63 + nul (wpa2 passphrase)
 #define SETTINGS_PAGE_PASSWORD_LEN  17  // 16 + nul
 #define SETTINGS_DEVICE_NAME_LEN    16  // 15 + nul
+#define SETTINGS_API_KEY_LEN        17  // 16 + nul
 
 typedef struct {
     uint8_t source, target;         // source 0: slot unused
@@ -247,7 +248,14 @@ typedef struct {
     uint8_t pad_names;                              // enum settings_pad_names
 
     uint8_t type_text;                              // text from the page: see SETTINGS_TYPE_TEXT_MAX
-} settings_t;                                       // 224 bytes, and full
+
+    // from here on the fields are stored beside the record older firmware
+    // reads (settings.c): 224 bytes above, which stay as they are
+    uint8_t net_manage;                             // 0/1: the management api (manage.h)
+    char api_key[SETTINGS_API_KEY_LEN];             // its key; empty: none made yet
+} settings_t;
+
+#define SETTINGS_V1_SIZE 224                        // what schema 1 holds
 
 /**
  * @return true if text may be typed from the page
@@ -274,6 +282,11 @@ void settings_defaults(settings_t *settings);
  *         0-9 and '-', not starting or ending with '-'
  */
 bool settings_device_name_ok(char const *name);
+
+/**
+ * @return true if the text can be an api key: empty, or 16 of a-z and 2-9
+ */
+bool settings_api_key_ok(char const *key);
 
 /**
  * @return true if every field is in range and every string terminated

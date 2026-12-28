@@ -65,6 +65,13 @@ void _noop_disp_write(uint8_t x, uint8_t y, char *message);
 bool disp_present(void);
 
 /**
+ * @brief How the display has taken what it was sent since boot: transfers it
+ *        acknowledged to the end, and ones it did not. A display that has
+ *        stopped answering shows as failures and a count that stands still.
+ */
+void disp_health(uint32_t *done, uint32_t *failed);
+
+/**
  * @brief Copy what the panel shows, to put back later with disp_restore().
  */
 void disp_save(uint8_t copy[DISP_FRAMEBUFFER_BYTES]);

@@ -110,6 +110,22 @@ bool profiles_matches(profile_t const *profile, settings_t const *settings);
 int profiles_put(profile_t const *profile);
 
 /**
+ * @brief Store several profiles in one flash write, each as profiles_put()
+ *        would: over the one of its name, else in a free slot.
+ *
+ * @return 0 if stored, -1 if they do not all fit (nothing is stored), -2 if
+ *         one is not sound or the write failed
+ */
+int profiles_put_many(profile_t const *list, unsigned count);
+
+/**
+ * @brief Empty every slot. Writes flash.
+ *
+ * @return false if the write failed
+ */
+bool profiles_clear(void);
+
+/**
  * @brief Empty a slot. Writes flash.
  *
  * @return false if the write failed

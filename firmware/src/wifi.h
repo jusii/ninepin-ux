@@ -27,6 +27,7 @@
 #define _WIFI_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "config.h"
@@ -135,6 +136,39 @@ typedef enum {
  * @return false if a previous save is still waiting
  */
 bool wifi_page_profile_submit(wifi_profile_op_t op, settings_t const *settings, char const *name, unsigned slot);
+
+/**
+ * @brief Say how the next save handed over treats a new network to join: kept
+ *        whatever happens (true), or tried for 30 s and given up for the
+ *        previous wi-fi settings if it cannot be joined (false, as every save
+ *        is unless told otherwise). Cyw43 background context, straight before
+ *        the wifi_page_..._submit() it is for.
+ */
+void wifi_page_keep(bool keep);
+
+/**
+ * @brief Store settings and put them into effect. A new network to join is
+ *        tried first unless keep is set: the wi-fi part is stored only once
+ *        it has been joined. Main loop.
+ *
+ * @param settings  checked here; its wi-fi part is put back to the stored one
+ *                  whilst a network is on trial
+ * @param what      a few words to start the result with, or NULL
+ * @param result    how it went, in a line
+ * @return true if stored
+ */
+bool wifi_store(settings_t *settings, bool keep, char *result, size_t result_size, char const *what);
+
+/**
+ * @return true whilst a new network is on trial
+ */
+bool wifi_trial(void);
+
+/**
+ * @return how the last trial of a new network went or stands, "" before any.
+ *         Any context.
+ */
+char const *wifi_trial_result(void);
 
 /**
  * @brief Hand a profile read from a file to the main loop, which stores it

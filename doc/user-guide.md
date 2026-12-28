@@ -116,6 +116,8 @@ the setting visited last. Defaults in **bold**.
 * Network control: **off**, on (see below)
 * Net screen: the target's screen size for absolute moves on DE9: **640x256** ... 1920x1080
 * Net mouse scale: mouse counts per screen pixel on DE9: 50%, 75%, **100%**, 150%, 200%
+* Net management: **off**, on (see [network management](#network-management))
+* Show api key, New api key
 
 **Board ›**
 * Display: **status**, hid diag, mouse diag (bottom line: movement, buttons `b`, last wheel step `w`, wheel reports counted `n`), off. Takes effect on save, no restart.
@@ -270,6 +272,9 @@ since power on (`lag reset`, or Clear, starts again).
   `http://ninepin-xxxx.local/`; log in with the page password (menu: Show page password).
 * **Device name:** set on the page; it replaces `ninepin-xxxx` as the access point's name and
   the `.local` address. Letters, digits and `-`, up to 15; empty goes back to `ninepin-xxxx`.
+* **A new network or password** is tried for 30 s; if the board cannot join, it goes back to the
+  network it was on and the page says why. Tick "Keep these even if the board cannot join now"
+  for a network that is not in range yet. The menu stores what it is given.
 * **Page password:** change it on the page (8 to 16 characters), or switch it off there or in
   the menu. Without it everyone on the network can change settings, use network control and,
   with Updates need BOOT = no, replace the firmware. New page password in the menu makes a
@@ -283,6 +288,12 @@ since power on (`lag reset`, or Clear, starts again).
   report.
 * Every menu setting (remaps read-only), plus the pad combos and profiles, the device name, the
   page password and Pair (2 min) for Bluetooth.
+* Settings file: Download the settings saves every setting, the combos, the remaps and the pad
+  profiles as a text file (no passwords, no api key). Restore from the file sets what the file
+  names and adds its profiles; the board's name and network stay unless ticked. Use it as a
+  backup or to set up another board the same way.
+* Reset the settings: settings and pad profiles as new; the device name, Wi-Fi, passwords and
+  api key stay. Factory defaults: everything goes, Bluetooth bonds too, and Wi-Fi goes off.
 * The settings are in groups that fold. Each group has a Save button: it stores the whole form
   and comes back to that group. Wi-Fi changes answer with where to find the board again.
 * No JavaScript.
@@ -331,6 +342,24 @@ curl -u admin:PASSWORD http://ninepin-xxxx.local/api/lag
 * `lag` is the [lag](#lag) section's figures, a line each; `POST lag/reset` clears them.
 * Safety: 5 wrong passwords lock that address out for 30 s; held keys, buttons and joystick
   lines are released after 60 s without a request; "net ctl active" shows on the OLED.
+
+## network management
+
+Scripts can read and change the board over Wi-Fi: settings, pad profiles, the settings file,
+the log, restart, resets, self-test, Bluetooth pairing and firmware updates. See [api](./api.md).
+
+* Wi-Fi = join network, Network management = on (page, menu or `api on` on the console). Off by
+  default; not available in access point mode.
+* Every call carries the **api key**: 16 characters the board makes, shown on the page and in the
+  menu. It is not the page password. New key ends the old one; switching management off keeps it.
+* Updates over the API wait for a BOOT press like any other, and only the page and the menu can
+  switch that off.
+* 5 wrong keys lock that address out for 30 s.
+
+```shell
+curl -H 'X-Ninepin-Key: KEY' http://ninepin-xxxx.local/api/ninepin/status
+curl -H 'X-Ninepin-Key: KEY' -d mode=c64 http://ninepin-xxxx.local/api/ninepin/settings
+```
 
 ## updates
 

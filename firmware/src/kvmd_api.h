@@ -36,6 +36,7 @@ typedef struct {
     char *json;                             // the server's buffer
     size_t size, len;
     char extra_head[128];                   // extra response header lines
+    char const *type;                       // the content type; NULL: json
     bool deferred;                          // answered later, http_server_api_complete()
 } kvmd_response_t;
 

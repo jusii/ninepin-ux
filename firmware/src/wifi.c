@@ -33,6 +33,7 @@
 #include "dhcp_server.h"
 #include "http_server.h"
 #include "kvmd_api.h"
+#include "manage.h"
 #include "radio.h"
 #include "settings_names.h"
 #include "util/debug_cons.h"
@@ -46,6 +47,7 @@
 #define WIFI_RETRY_MS           15000   // a failed join tries again after this
 #define WIFI_PASSWORD_RETRY_MS  10000
 #define WIFI_PAGE_PASSWORD_LEN  10
+#define WIFI_TRIAL_MS           30000   // a new network has this long to be joined
 
 // no 0/o, 1/l/i: read off a small oled and typed on a phone
 static char const password_alphabet[] = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -104,6 +106,16 @@ static char password_pending[SETTINGS_PAGE_PASSWORD_LEN];   // empty: keep the p
 static bool password_pending_open;
 static volatile bool password_pending_ready;
 static char page_result[96] = "-";
+static bool page_pending_keep;          // the wi-fi details stay even if they cannot be joined now
+
+// a network being tried: joined within WIFI_TRIAL_MS it is stored, else the
+// board goes back to what the settings (still) say
+static bool trial;
+static char trial_ssid[SETTINGS_WIFI_SSID_LEN];
+static char trial_password[SETTINGS_WIFI_PASSWORD_LEN];
+static uint32_t trial_since;
+static char trial_result[96] = "";
+static uint32_t follow_after;           // the settings are followed from then on: an answer leaves first
 
 // what the page shows; written under the lwip lock, which the page's
 // callbacks run under
@@ -432,6 +444,8 @@ static void sta_stop(void)
     sta_up = false;
 }
 
+static void trial_joined(void);
+
 static void sta_poll(uint32_t now)
 {
     int link;
@@ -459,6 +473,10 @@ static void sta_poll(uint32_t now)
             ahprintf("[wifi] page at http://%s/ and http://%s.local/\n", ip_text, name);
             set_state(WIFI_STATE_JOINED);
         }
+        // the network on trial, not the one the board was on when the trial began
+        if (trial && (running == SETTINGS_WIFI_JOIN) && !strcmp(joined_ssid, trial_ssid)
+            && !strcmp(joined_password, trial_password))
+            trial_joined();
         return;
     }
 
@@ -514,9 +532,19 @@ static void start(settings_t const *s)
 
 static void follow_settings(void)
 {
+    static settings_t tried;            // main loop only
     settings_t const *s = settings_get();
     bool change = false;
     bool renamed = follow_name();
+
+    // a network on trial stands in for the settings' own
+    if (trial) {
+        tried = *s;
+        tried.wifi_mode = SETTINGS_WIFI_JOIN;
+        memcpy(tried.wifi_ssid, trial_ssid, sizeof(tried.wifi_ssid));
+        memcpy(tried.wifi_password, trial_password, sizeof(tried.wifi_password));
+        s = &tried;
+    }
 
     if (state == WIFI_STATE_NO_RADIO && running == s->wifi_mode)
         return;
@@ -581,6 +609,11 @@ bool wifi_page_profile_submit(wifi_profile_op_t op, settings_t const *settings, 
     return true;
 }
 
+void wifi_page_keep(bool keep)
+{
+    page_pending_keep = keep;
+}
+
 bool wifi_page_profile_add(profile_t const *profile)
 {
     if (page_pending_ready)
@@ -610,6 +643,122 @@ static void page_result_set(char const *result)
     cyw43_arch_lwip_begin();
     snprintf(page_result, sizeof(page_result), "%s", result);
     cyw43_arch_lwip_end();
+}
+
+//--------------------------------------------------------------------+
+// a new network on trial
+//--------------------------------------------------------------------+
+
+static void trial_result_set(char const *result)
+{
+    cyw43_arch_lwip_begin();
+    snprintf(trial_result, sizeof(trial_result), "%s", result);
+    cyw43_arch_lwip_end();
+    ahprintf("[wifi] %s\n", result);
+}
+
+char const *wifi_trial_result(void)
+{
+    return trial_result;
+}
+
+bool wifi_trial(void)
+{
+    return trial;
+}
+
+/**
+ * the network on trial is joined: now it goes into the settings
+ */
+static void trial_joined(void)
+{
+    settings_t settings = *settings_get();
+    char result[sizeof(trial_result)];
+
+    trial = false;
+    settings.wifi_mode = SETTINGS_WIFI_JOIN;
+    memcpy(settings.wifi_ssid, trial_ssid, sizeof(settings.wifi_ssid));
+    memcpy(settings.wifi_password, trial_password, sizeof(settings.wifi_password));
+    memset(trial_password, 0, sizeof(trial_password));
+    if (settings_save(&settings))
+        snprintf(result, sizeof(result), "joined \"%.32s\": stored", settings.wifi_ssid);
+    else
+        snprintf(result, sizeof(result), "joined \"%.32s\", but not stored: the flash write failed",
+            settings.wifi_ssid);
+    trial_result_set(result);
+}
+
+static void trial_task(uint32_t now)
+{
+    char result[sizeof(trial_result)];
+
+    if (!trial || ((uint32_t)(now - trial_since) < WIFI_TRIAL_MS))
+        return;
+
+    trial = false;
+    memset(trial_password, 0, sizeof(trial_password));
+    snprintf(result, sizeof(result), "could not join \"%.32s\" in %u s (%s): back as it was", trial_ssid,
+        WIFI_TRIAL_MS / 1000u, link_name(last_link));
+    trial_result_set(result);
+    page_result_set(result);
+    // follow_settings() sees the settings' own network again and restarts
+}
+
+bool wifi_store(settings_t *settings, bool keep, char *result, size_t result_size, char const *what)
+{
+    settings_t const *current = settings_get();
+    bool mode_changed = settings->mode != current->mode;
+    bool network = (settings->wifi_mode == SETTINGS_WIFI_JOIN) && settings->wifi_ssid[0]
+        && ((current->wifi_mode != SETTINGS_WIFI_JOIN) || strcmp(settings->wifi_ssid, current->wifi_ssid) != 0
+            || strcmp(settings->wifi_password, current->wifi_password) != 0);
+    bool try_it = network && !keep;
+
+    if (!settings_valid(settings)) {
+        snprintf(result, result_size, "not stored: the settings were not valid");
+        return false;
+    }
+
+    // any save ends a trial in progress: what is stored is what was asked for last
+    if (trial) {
+        trial = false;
+        trial_result_set("the network on trial was given up: the settings were saved again");
+    }
+
+    if (try_it) {
+        memcpy(trial_ssid, settings->wifi_ssid, sizeof(trial_ssid));
+        memcpy(trial_password, settings->wifi_password, sizeof(trial_password));
+        // the wi-fi part stays as stored until the new network has been joined
+        settings->wifi_mode = current->wifi_mode;
+        memcpy(settings->wifi_ssid, current->wifi_ssid, sizeof(settings->wifi_ssid));
+        memcpy(settings->wifi_password, current->wifi_password, sizeof(settings->wifi_password));
+    }
+
+    if (!settings_save(settings)) {
+        snprintf(result, result_size, "not stored: the flash write failed");
+        return false;
+    }
+
+    if (try_it) {
+        trial = true;
+        trial_since = now_ms();
+        snprintf(result, result_size, "%sstored; trying \"%.32s\" for %u s", what ? what : "", trial_ssid,
+            WIFI_TRIAL_MS / 1000u);
+        trial_result_set(result);
+    } else {
+        snprintf(result, result_size, "%sstored at %lu s after boot", what ? what : "",
+            (unsigned long)(now_ms() / 1000u));
+    }
+
+    // whoever asked hears how it went before wi-fi changes under them
+    follow_after = now_ms() + 700u;
+    if (!follow_after)
+        follow_after = 1;
+
+    // as the menu does: the mode last, then everything else
+    if (mode_changed)
+        run_mode_set((run_mode_t)settings->mode);
+    apply_settings();
+    return true;
 }
 
 static void page_password_task(void)
@@ -649,7 +798,6 @@ static void page_save_work(void)
 {
     settings_t settings;
     uint32_t interrupts;
-    bool mode_changed;
     char result[sizeof(page_result)];
     char what[40] = "";
     wifi_profile_op_t op;
@@ -716,9 +864,11 @@ static void page_save_work(void)
             snprintf(what, sizeof(what), "profile %s deleted, ", profile_name);
         }
     } else {
-        // the page's settings form never sets these; keep what the board has
+        // a settings form never sets these; keep what the board has
         settings.page_open = settings_get()->page_open;
         memcpy(settings.page_password, settings_get()->page_password, sizeof(settings.page_password));
+        settings.net_manage = settings_get()->net_manage;
+        memcpy(settings.api_key, settings_get()->api_key, sizeof(settings.api_key));
     }
 
     if ((op == WIFI_PROFILE_SAVE) && settings_valid(&settings)) {
@@ -739,19 +889,7 @@ static void page_save_work(void)
         snprintf(what, sizeof(what), "profile %s saved, ", profile_name);
     }
 
-    mode_changed = settings.mode != settings_get()->mode;
-
-    if (!settings_valid(&settings)) {
-        snprintf(result, sizeof(result), "not stored: the settings were not valid");
-    } else if (!settings_save(&settings)) {
-        snprintf(result, sizeof(result), "not stored: the flash write failed");
-    } else {
-        snprintf(result, sizeof(result), "%sstored at %lu s after boot", what, (unsigned long)(now_ms() / 1000u));
-        // as the menu does: the mode last, then everything else
-        if (mode_changed)
-            run_mode_set((run_mode_t)settings.mode);
-        apply_settings();
-    }
+    wifi_store(&settings, page_pending_keep, result, sizeof(result), what);
     ahprintf("[web] settings %s\n", result);
     page_result_set(result);
 }
@@ -761,6 +899,7 @@ static void page_save_task(void)
     if (!page_pending_ready)
         return;
     page_save_work();
+    page_pending_keep = false;
     page_storing_valid = false;
     page_busy = false;
 }
@@ -798,6 +937,8 @@ void wifi_task(void)
     http_server_task();
     // network keyboard / mouse to the outputs
     kvmd_api_task();
+    // what the management api, the page or the menu asked for
+    manage_task();
 
     // a page password exists from the first boot on (and again after the
     // factory defaults cleared it)
@@ -808,7 +949,11 @@ void wifi_task(void)
         wifi_new_page_password();
     }
 
-    follow_settings();
+    trial_task(now);
+    if (follow_after && ((int32_t)(now - follow_after) >= 0))
+        follow_after = 0;
+    if (!follow_after)
+        follow_settings();
 
     if ((uint32_t)(now - last_poll) < WIFI_POLL_MS)
         return;

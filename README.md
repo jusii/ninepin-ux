@@ -53,6 +53,7 @@ rev7 and rev7.1 run the same firmware and fit the same case. Older boards: [hist
 
 * [user guide](./doc/user-guide.md): connecting, first install, modes, menu, pads, Bluetooth,
   Wi-Fi, network control, updates.
+* [api](./doc/api.md): managing the board from a script over Wi-Fi.
 * [board](./doc/board.md): connectors, power, encoder, OLED.
 * [build](./doc/build.md): firmware build, ordering and assembling a board, the case.
 * [errata](./doc/errata.md): read before building.

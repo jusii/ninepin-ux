@@ -27,6 +27,12 @@
 void web_page_init(void);
 
 /**
+ * @return the slot this firmware runs from: "A", "B", "?" before
+ *         web_page_init()
+ */
+char const *web_page_boot_slot(void);
+
+/**
  * @brief The status and settings page.
  *
  * @return its length, or 0 if it did not fit

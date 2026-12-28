@@ -45,52 +45,10 @@
 // the choices, in page order
 //--------------------------------------------------------------------+
 
-typedef struct {
-    char const *group;              // non-NULL: a new group (a details box) starts here
-    char const *key;
-    char const *label;
-    uint16_t offset;
-    settings_names_t const *names;
-} web_choice_t;
+#define choices         settings_choices
+#define CHOICE_COUNT    settings_choice_count
+typedef settings_choice_t web_choice_t;
 
-#define CHOICE(group, key, label, field, names) \
-    { group, key, label, offsetof(settings_t, field), &settings_names_##names }
-
-static const web_choice_t choices[] = {
-    CHOICE("Mode", "mode", "Mode", mode, mode),
-    CHOICE("Ports in Amiga mode", "amiga_port1", "Port 1", amiga_port[0], amiga_port),
-    CHOICE(NULL, "amiga_port2", "Port 2", amiga_port[1], amiga_port),
-    CHOICE("Ports in C64 mode", "c64_port1", "Port 1", c64_port[0], c64_port),
-    CHOICE(NULL, "c64_port2", "Port 2", c64_port[1], c64_port),
-    CHOICE("Pads", "pad_swap", "Swap players", pad_swap, no_yes),
-    CHOICE(NULL, "pad_merge", "Merge all pads", pad_merge, no_yes),
-    CHOICE(NULL, "pad_directions", "Pad directions", pad_directions, directions),
-    CHOICE(NULL, "pad_deadzone", "Stick deadzone", pad_deadzone, deadzone),
-    CHOICE(NULL, "pad_triangle", "Triangle button", pad_triangle, triangle),
-    CHOICE(NULL, "pad_autofire", "Autofire rate", pad_autofire, autofire),
-    CHOICE(NULL, "pad_touchpad", "Touchpad mouse", pad_touchpad, off_on),
-    CHOICE(NULL, "pad_names", "Pad names", pad_names, pad_names),
-    CHOICE("Mouse", "wheel_enabled", "Mouse wheel", wheel_enabled, off_on),
-    CHOICE(NULL, "wheel_reverse", "Wheel direction", wheel_reverse, wheel_dir),
-    CHOICE(NULL, "mouse_speed", "Mouse speed", mouse_speed, mouse_speed),
-    CHOICE("PC keyboard to the Amiga", "kb_preset", "Keyboard preset", kb_preset, kb_preset),
-    CHOICE(NULL, "kb_help", "Help key", kb_help, kb_help),
-    CHOICE(NULL, "kb_delete", "Del key", kb_delete, kb_delete),
-    CHOICE(NULL, "kb_iso", "ISO key", kb_iso, kb_iso),
-    CHOICE("Amiga keyboard to USB", "ak_parens", "Numpad ( )", ak_parens, ak_parens),
-    CHOICE(NULL, "ak_cad", "Ctrl-Amiga-Amiga", ak_cad, ak_cad),
-    CHOICE("Bluetooth", "bt_enabled", "Bluetooth", bt_enabled, off_on),
-    CHOICE(NULL, "bt_pairing", "Pairing", bt_pairing, bt_pairing),
-    CHOICE("Board", "display", "Display", display, display),
-    CHOICE(NULL, "watchdog", "Watchdog", watchdog, watchdog),
-    CHOICE(NULL, "ota_needs_boot", "Updates need a BOOT press", ota_needs_boot, no_yes),
-    CHOICE("Wi-Fi", "wifi_mode", "Wi-Fi", wifi_mode, wifi),
-    CHOICE("Network control", "net_control", "Network control", net_control, off_on),
-    CHOICE(NULL, "net_screen", "Target screen (DE9 mouse)", net_screen, net_screen),
-    CHOICE(NULL, "net_scale", "Mouse counts per pixel", net_scale, net_scale),
-};
-
-#define CHOICE_COUNT (sizeof(choices) / sizeof(choices[0]))
 
 static char boot_slot[16] = "?";
 
@@ -103,6 +61,11 @@ void web_page_init(void)
         snprintf(boot_slot, sizeof(boot_slot), "%s", (boot.partition == 0) ? "A" : (boot.partition == 1) ? "B"
             : "no partitions");
 #endif
+}
+
+char const *web_page_boot_slot(void)
+{
+    return boot_slot;
 }
 
 //--------------------------------------------------------------------+
@@ -319,8 +282,11 @@ static void put_wifi(writer_t *w, settings_t const *s)
         "<label>Its password <input type=password name=wifi_password maxlength=63 autocomplete=off "
         "placeholder=\"%s\"></label>"
         "<label>Open network, no password <input type=checkbox name=wifi_open value=1></label>"
+        "<label>Keep these even if the board cannot join now <input type=checkbox name=wifi_keep value=1></label>"
         "<p><small>The device name is the access point's name and the address in join mode (letters, "
-        "digits and -, up to 15; empty: the board's own). Join mode answers at http://",
+        "digits and -, up to 15; empty: the board's own). A new network is tried for 30 s: if the board "
+        "cannot join it, it comes back as it was, unless told to keep it (for a network that is not in "
+        "reach yet). Join mode answers at http://",
         s->wifi_password[0] ? "(stored; empty keeps it)" : "(none)");
     put_text(w, wifi_name(), 32);
     put(w, ".local/ and asks for the page password (below). "
@@ -454,7 +420,8 @@ size_t web_page_render(char *out, size_t size, char const *at, char const *note)
     put_text(&w, wifi_name(), 32);
     put(&w, "</h1>");
     // the note goes where the save was made; at the top if that is nowhere
-    if (at && (!strcmp(at, "combos") || !strcmp(at, "save") || !strcmp(at, "update")))
+    if (at && (!strcmp(at, "combos") || !strcmp(at, "save") || !strcmp(at, "update") || !strcmp(at, "manage")
+        || !strcmp(at, "config")))
         placed = true;
     for (size_t i = 0; at && !placed && (i < CHOICE_COUNT); i++)
         placed = choices[i].group && (strcmp(at, choices[i].key) == 0);
@@ -649,6 +616,51 @@ size_t web_page_render(char *out, size_t size, char const *at, char const *note)
     if (wifi_page_needs_password())
         put(&w, "<form method=post action=/logout><input type=hidden name=t value=%s>"
             "<p><button>Log out</button></form>", http_server_token());
+
+    // the management api: its switch and its key
+    put(&w, "<h2 id=manage>Network management</h2><form method=post action=/manage>"
+        "<input type=hidden name=t value=%s>"
+        "<label>Network management <select name=manage><option value=0%s>off<option value=1%s>on</select></label>",
+        http_server_token(), s->net_manage ? "" : " selected", s->net_manage ? " selected" : "");
+    put(&w, "<label>Api key <code>%s</code></label><p><button>Save</button> "
+        "<button name=newkey value=1>New key</button>", s->api_key[0] ? s->api_key : "(made when switched on)");
+    if (note && at && (strcmp(at, "manage") == 0)) {
+        put(&w, " <b>");
+        put_text(&w, note, 110);
+        put(&w, "</b>");
+    }
+    put(&w, "</form><p><small>With this on, a program that sends the key can read and change the settings and "
+        "pad profiles, read the log, restart and reset the board, run the self-test and update the firmware "
+        "(<a href=https://github.com/jusii/ninepin-ux/blob/master/doc/api.md>the calls</a>). In join mode only. "
+        "A new key ends the old one. Updates wait for a BOOT press if the Board setting says so, and only this "
+        "page and the board's menu switch that off.</small>");
+
+    // the settings as a file; the resets
+    put(&w, "<h2 id=config>Settings file</h2>"
+        "<form method=post action=/config-file><input type=hidden name=t value=%s>"
+        "<p><button>Download the settings</button></form>"
+        "<form method=post action=/config-restore enctype=multipart/form-data>"
+        "<input type=hidden name=t value=%s>"
+        "<p><input type=file name=file accept=.txt required>"
+        "<label>Take the device name and Wi-Fi network from it too <input type=checkbox name=identity value=1></label>"
+        "<label>Keep that network even if the board cannot join now <input type=checkbox name=keep value=1></label>"
+        "<p><button>Restore from the file</button>", http_server_token(), http_server_token());
+    if (note && at && (strcmp(at, "config") == 0)) {
+        put(&w, " <b>");
+        put_text(&w, note, 110);
+        put(&w, "</b>");
+    }
+    put(&w, "</form><p><small>The file holds every setting, the combos, the remaps and the pad profiles, not "
+        "the passwords or the api key. Restoring sets what the file names and adds its profiles; the board's "
+        "name and network stay unless ticked, and network management, network control and a BOOT press for "
+        "updates stay as the board has them.</small>"
+        "<form method=post action=/reset><input type=hidden name=t value=%s>"
+        "<label>This cannot be undone <input type=checkbox name=sure value=1 required></label>"
+        "<p><button name=kind value=settings>Reset the settings</button> "
+        "<button name=kind value=factory>Factory defaults</button></form>"
+        "<p><small>Reset the settings: the settings and pad profiles as new; the device name, Wi-Fi, "
+        "passwords and api key stay, and so does this page. Factory defaults: everything goes, Bluetooth "
+        "bonds too, and Wi-Fi goes off.</small>", http_server_token());
 
     // firmware
     put(&w, "<h2 id=update>Firmware update</h2>"

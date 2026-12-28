@@ -29,11 +29,14 @@ figures in `lag.c` and network control in `kvmd_api.c`.
 R=$PWD; H=$R/tools/rev7-bench/hosttest; B=/tmp/ahp-ci-rev7-bt/src
 F="-std=gnu11 -g -O1 -Wall -Wextra -DBOARD_HIDPICO_REV7 -DENABLE_BLUETOOTH_HID -DPICO_RP2040=0 \
    -fsanitize=address,undefined -I $H/inc2 -I $H/inc -I $R/firmware/src"
-gcc $F -o /tmp/ahp_ota_t $H/ota_test.c $R/firmware/src/{ota,http_server,web_page,web_auth,profiles,profile_text,settings_names}.c
+gcc $F -DCFG_TUSB_MCU=0 -I $H/inc3 -o /tmp/ahp_ota_t $H/ota_test.c $R/firmware/src/{ota,http_server,web_page,web_auth,profiles,profile_text,settings_names}.c
 ASAN_OPTIONS=detect_leaks=0 /tmp/ahp_ota_t $B/ninepin-ux.uf2 $B/ninepin-ux.bin $B/partition-table.uf2
 ASAN_OPTIONS=detect_leaks=0 /tmp/ahp_ota_t $B/ninepin-ux.uf2 $B/ninepin-ux.bin $B/partition-table.uf2 trial
-gcc $F -o /tmp/ahp_web_t $H/test.c $R/firmware/src/{http_server,web_page,web_auth,profiles,profile_text,settings_names}.c
+gcc $F -DCFG_TUSB_MCU=0 -DPICO_BOARD=\"host\" -I $H/inc3 -o /tmp/ahp_web_t $H/test.c \
+   $R/firmware/src/{http_server,web_page,web_auth,profiles,profile_text,settings_names,manage,settings_text}.c
 ASAN_OPTIONS=detect_leaks=0 /tmp/ahp_web_t
+gcc $F -o /tmp/ahp_settings_t $H/settings_test.c $R/firmware/src/settings.c
+/tmp/ahp_settings_t
 gcc $F -DCFG_TUSB_MCU=0 -I $H/inc3 -include $H/inc2/fake_sdk.h -o /tmp/ahp_pads_t $H/pads_test.c $R/firmware/src/pads.c
 /tmp/ahp_pads_t
 gcc $F -o /tmp/ahp_ptext_t $H/profile_text_test.c $R/firmware/src/profile_text.c
@@ -52,6 +55,11 @@ profile, the 16-slot record carried over), the per-group Save and its way back, 
 and uploads; `pads_test.c` what a combo button does to the outputs, PS + d-pad and
 network control's hold on a port; `kvmd_test.c` the joystick call, `info`, `lag` and letting go. `test.c`
 writes the rendered page to `page.html` in the current directory: run it from `/tmp`.
+
+`test.c` also runs the management API (`manage.c`, `settings_text.c`): the key and its lock-out,
+every call, the settings file there and back, and the page's Network management, Settings file
+and reset forms. `settings_test.c` covers the settings record in flash: the part older firmware
+reads, the fields added beside it, and each firmware reading what the other wrote.
 
 `profile_text_test.c` covers the pad profile file format and reads every file in `profiles/`.
 

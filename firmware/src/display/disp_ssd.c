@@ -63,6 +63,7 @@ static volatile bool bus_borrowed = false;
 
 // the isr is only installed once a display has answered
 static bool display_present = false;
+static volatile uint32_t transfers_done, transfers_failed;
 
 static volatile uint8_t queue_depth = 0;
 
@@ -204,6 +205,11 @@ static void disp_ssd_i2c_irqh(void)
         _stop = true;
     }
 
+    if (_abort || !_stop)
+        transfers_failed++;
+    else
+        transfers_done++;
+
     // if an abort happened (not end of transmission), abort dma, reinit i2c
     if (_abort || !_stop) {
         dma_channel_abort(tx_chan);
@@ -333,8 +339,10 @@ bool disp_i2c_init(void)
 
     // check for presence of display in blocking mode before we do anything dma related
     uint8_t command[2] = {0x80, SET_DISP_ON_OFF | 0x00}; // tell display to turn off
-    int result = i2c_write_blocking(I2C_PORT, SSD_ADDR, command, sizeof(command), false);
-    if (result == PICO_ERROR_GENERIC) {
+    // (with a way out: this also runs from the interrupt, after a transfer the
+    // display did not take, and a bus held low would keep it there for good)
+    int result = i2c_write_timeout_us(I2C_PORT, SSD_ADDR, command, sizeof(command), false, 20000);
+    if (result < 0) {
         // no device present
         // @todo setup function pointers but point them at noops if we discover the device is not present here.
         //       that way we don't end up wasting cycles firing data indiscriminately at something not present.
@@ -693,6 +701,12 @@ void _real_disp_write(uint8_t x, uint8_t y, char *message)
 bool disp_present(void)
 {
     return display_present;
+}
+
+void disp_health(uint32_t *done, uint32_t *failed)
+{
+    *done = transfers_done;
+    *failed = transfers_failed;
 }
 
 // the writer that reaches the panel, whatever disp_write points at just now

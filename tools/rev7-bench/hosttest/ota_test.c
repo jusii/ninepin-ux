@@ -131,6 +131,21 @@ bool settings_device_name_ok(char const *n) { (void)n; return true; }
 bool wifi_page_password_submit(char const *p, bool open) { (void)p; (void)open; return true; }
 
 // the network-control api is not under test here: answer every call 404
+// the management api and the settings file are not under test here
+#include "manage.h"
+void manage_api_handle(kvmd_request_t const *req, kvmd_response_t *resp) { (void)req; resp->status = 404; resp->len = 0; }
+int manage_authenticate(kvmd_request_t const *req) { (void)req; return -2; }
+bool manage_ask(manage_ask_t what) { (void)what; return false; }
+bool manage_restore(bool keep) { (void)keep; return false; }
+settings_text_t *manage_staging(void) { return NULL; }
+bool manage_busy(void) { return false; }
+char const *manage_result(void) { return ""; }
+void wifi_page_keep(bool keep) { (void)keep; }
+void settings_text_begin(settings_text_t *t, settings_t const *c, unsigned f) { (void)t; (void)c; (void)f; }
+bool settings_text_read(settings_text_t *t, char const *x, size_t n, char *e, size_t es) { (void)t; (void)x; (void)n; (void)e; (void)es; return false; }
+size_t settings_text_write(char *o, size_t n, settings_t const *s, char const *t) { (void)o; (void)n; (void)s; (void)t; return 0; }
+size_t settings_text_escape(char *o, size_t n, char const *t) { return (size_t)snprintf(o, n, "%s", t); }
+size_t kvmd_api_error(char *o, size_t n, char const *e, char const *m) { return (size_t)snprintf(o, n, "{\"error\": \"%s %s\"}", e, m); }
 void kvmd_api_handle(kvmd_request_t const *req, kvmd_response_t *resp)
 {
     (void)req;

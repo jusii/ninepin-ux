@@ -16,7 +16,7 @@
 #include "pad.h"
 #include "web_page.h"
 
-#define HEAD "ninepin-ux pad profile"
+#define HEAD PROFILE_TEXT_HEAD
 
 static char const *const buttons[SETTINGS_PAD_COMBO_BUTTONS] = {
     "west", "south", "east", "north", "l1", "r1", "l2", "r2",
@@ -58,7 +58,6 @@ static void put(writer_t *w, char const *format, ...)
 size_t profile_text_write(profile_t const *profile, char *out, size_t size)
 {
     writer_t w = { out, size, 0, size == 0 };
-    char key[8];
 
     put(&w, HEAD "\nname=%s\nmachine=%s\ndirections=%s\ntriangle=%s\nautofire=%s\n", profile->name,
         machines[profile->machine % PROFILE_FOR_COUNT], directions[profile->pad_directions % SETTINGS_PAD_DIR_COUNT],
@@ -66,18 +65,27 @@ size_t profile_text_write(profile_t const *profile, char *out, size_t size)
         rates[profile->pad_autofire % SETTINGS_PAD_AUTOFIRE_COUNT]);
 
     for (unsigned i = 0; i < SETTINGS_PAD_COMBOS; i++) {
-        settings_combo_t const *c = &profile->combo[i];
+        char combo[PROFILE_TEXT_COMBO_MAX];
 
-        if ((c->button < 1) || (c->button > SETTINGS_PAD_COMBO_BUTTONS))
-            continue;
-        put(&w, "combo=%s", buttons[c->button - 1]);
-        for (unsigned bit = 0; bit < 8; bit++)
-            if (c->outputs & (1u << bit))
-                put(&w, " %s", outputs[bit]);
-        if (c->key)
-            put(&w, " key=%s", web_page_key_name(c->key, key));
-        put(&w, "\n");
+        if (profile_text_combo_write(&profile->combo[i], combo, sizeof(combo)))
+            put(&w, "combo=%s\n", combo);
     }
+    return w.full ? 0 : w.length;
+}
+
+size_t profile_text_combo_write(settings_combo_t const *c, char *out, size_t size)
+{
+    writer_t w = { out, size, 0, size == 0 };
+    char key[8];
+
+    if ((c->button < 1) || (c->button > SETTINGS_PAD_COMBO_BUTTONS))
+        return 0;
+    put(&w, "%s", buttons[c->button - 1]);
+    for (unsigned bit = 0; bit < 8; bit++)
+        if (c->outputs & (1u << bit))
+            put(&w, " %s", outputs[bit]);
+    if (c->key)
+        put(&w, " key=%s", web_page_key_name(c->key, key));
     return w.full ? 0 : w.length;
 }
 
@@ -95,7 +103,7 @@ static bool fail(char *error, size_t size, unsigned line, char const *what)
     return false;
 }
 
-static bool read_combo(char *value, settings_combo_t *combo)
+bool profile_text_combo_read(char *value, settings_combo_t *combo)
 {
     char *save = NULL;
     char *word = strtok_r(value, " \t", &save);
@@ -205,7 +213,7 @@ bool profile_text_read(char const *text, size_t length, profile_t *profile, char
         } else if (strcasecmp(line, "combo") == 0) {
             if (combos >= SETTINGS_PAD_COMBOS)
                 return fail(error, error_size, line_number, "more combos than a profile holds");
-            if (!read_combo(value, &profile->combo[combos]))
+            if (!profile_text_combo_read(value, &profile->combo[combos]))
                 return fail(error, error_size, line_number, "no such button, output or key");
             combos++;
         } else {

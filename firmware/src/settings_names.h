@@ -12,6 +12,7 @@
 #ifndef _SETTINGS_NAMES_H
 #define _SETTINGS_NAMES_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -45,5 +46,18 @@ extern const settings_names_t settings_names_kb_delete;
 extern const settings_names_t settings_names_kb_iso;
 extern const settings_names_t settings_names_ak_parens;
 extern const settings_names_t settings_names_ak_cad;
+
+// the settings that are one of a few named values, in the page's order:
+// what the page, the management api and a settings file call each
+typedef struct {
+    char const *group;              // non-NULL: a new group of the page starts here
+    char const *key;
+    char const *label;
+    uint16_t offset;                // offsetof(settings_t, field)
+    settings_names_t const *names;
+} settings_choice_t;
+
+extern const settings_choice_t settings_choices[];
+extern const unsigned settings_choice_count;
 
 #endif // _SETTINGS_NAMES_H

@@ -42,6 +42,7 @@
 #endif
 #include "profiles.h"
 #ifdef HAS_WIFI
+#include "manage.h"
 #include "wifi.h"
 #endif
 
@@ -91,6 +92,8 @@ static void action_bt_forget(void);
 #ifdef HAS_WIFI
 static void action_page_password_show(void);
 static void action_page_password_new(void);
+static void action_api_key_show(void);
+static void action_api_key_new(void);
 #endif
 static void action_previous_firmware(void);
 static void action_net_update(void);
@@ -161,6 +164,9 @@ static const menu_item_t items[] = {
     CHOICE(G_WIFI, "Network control",   net_control,    names_off_on,       NULL),
     CHOICE(G_WIFI, "Net screen",        net_screen,     names_net_screen,   NULL),
     CHOICE(G_WIFI, "Net mouse scale",   net_scale,      names_net_scale,    NULL),
+    CHOICE(G_WIFI, "Net management",    net_manage,     names_off_on,       NULL),
+    ACTION(G_WIFI, "Show api key",      action_api_key_show),
+    ACTION(G_WIFI, "New api key",       action_api_key_new),
 #endif
 
     CHOICE(G_BOARD, "Display",          display,        names_display,      NULL),
@@ -499,6 +505,26 @@ static void action_page_password_show(void)
     char const *password = settings_get()->page_password;
 
     snprintf(page_password_notice, sizeof(page_password_notice), "pw %s", *password ? password : "(none yet)");
+    notice = page_password_notice;
+}
+
+static void action_api_key_show(void)
+{
+    char const *key = settings_get()->api_key;
+
+    // sixteen characters: the line is theirs
+    snprintf(page_password_notice, sizeof(page_password_notice), "%s", *key ? key : "(none: switch it on)");
+    notice = page_password_notice;
+}
+
+static void action_api_key_new(void)
+{
+    if (!manage_key_new()) {
+        notice = "save failed";
+        return;
+    }
+    memcpy(edited.api_key, settings_get()->api_key, sizeof(edited.api_key));
+    snprintf(page_password_notice, sizeof(page_password_notice), "%s", settings_get()->api_key);
     notice = page_password_notice;
 }
 

@@ -32,6 +32,8 @@ if (ENABLE_BLUETOOTH_HID)
     http_server.c
     kvmd_api.c
     kvmd_keys.c
+    manage.c
+    settings_text.c
     web_auth.c
     web_page.c
     wifi.c

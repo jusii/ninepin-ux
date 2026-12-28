@@ -12,7 +12,8 @@
  * sector, so a write cut short by power loss leaves the previous record intact.
  *
  * differences from the original: this tree's own record layout (schema 1, no
- * migrations), and records are read through the untranslated xip window, since
+ * migrations; fields added later sit in the next flash page, see
+ * settings_more_t), and records are read through the untranslated xip window, since
  * on rev7 the image may run from partition slot B, which the bootrom maps onto
  * XIP_BASE in place of the start of flash.
  */
@@ -43,13 +44,29 @@ typedef struct {
     uint32_t schema;
     uint32_t length;
     uint32_t sequence;
-    settings_t values;
+    uint8_t values[SETTINGS_V1_SIZE];   // settings_t up to net_manage
     uint32_t crc;
 } settings_record_t;
 
+// the fields added since: in the flash page after the record's, where older
+// firmware neither looks nor writes. it reads the record as before, and a
+// save of its own leaves the page erased, which reads here as "none": the
+// added fields at their defaults
+#define SETTINGS_MORE_MAGIC 0x58484141u     // "AAHX"
+#define SETTINGS_MORE_SIZE  (sizeof(settings_t) - SETTINGS_V1_SIZE)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t length;
+    uint32_t sequence;                  // the record's: the two were written together
+    uint8_t values[SETTINGS_MORE_SIZE];
+    uint32_t crc;
+} __attribute__((packed)) settings_more_t;
+
 _Static_assert(FLASH_SECTOR_SIZE == 4096, "settings assume 4K flash sectors");
-_Static_assert(sizeof(settings_t) == 224, "settings_t changed size: bump SETTINGS_SCHEMA");
+_Static_assert(offsetof(settings_t, net_manage) == SETTINGS_V1_SIZE, "the schema 1 part of settings_t moved");
 _Static_assert(sizeof(settings_record_t) <= FLASH_PAGE_SIZE, "a settings record must fit one flash page");
+_Static_assert(sizeof(settings_more_t) <= FLASH_PAGE_SIZE, "the added fields must fit one flash page");
 
 static settings_t active;
 static int current_bank = -1;
@@ -111,6 +128,20 @@ bool settings_device_name_ok(char const *name)
     return true;
 }
 
+bool settings_api_key_ok(char const *key)
+{
+    size_t length = strlen(key);
+
+    if (!length)
+        return true;
+    if (length != SETTINGS_API_KEY_LEN - 1)
+        return false;
+    for (size_t i = 0; i < length; i++)
+        if (!((key[i] >= 'a' && key[i] <= 'z') || (key[i] >= '2' && key[i] <= '9')))
+            return false;
+    return true;
+}
+
 static bool remaps_ok(settings_remap_t const *remap)
 {
     for (unsigned i = 0; i < SETTINGS_REMAP_SLOTS; i++) {
@@ -167,13 +198,13 @@ bool settings_valid(settings_t const *s)
         && string_ok(s->wifi_ssid, sizeof(s->wifi_ssid))
         && string_ok(s->wifi_password, sizeof(s->wifi_password))
         && string_ok(s->page_password, sizeof(s->page_password))
-        && string_ok(s->device_name, sizeof(s->device_name)) && settings_device_name_ok(s->device_name);
+        && string_ok(s->device_name, sizeof(s->device_name)) && settings_device_name_ok(s->device_name)
+        && (s->net_manage <= 1)
+        && string_ok(s->api_key, sizeof(s->api_key)) && settings_api_key_ok(s->api_key);
 }
 
-static uint32_t record_crc(settings_record_t const *record)
+static uint32_t bytes_crc(uint8_t const *bytes, size_t length)
 {
-    uint8_t const *bytes = (uint8_t const *)record;
-    size_t length = offsetof(settings_record_t, crc);
     uint32_t crc = UINT32_MAX;
 
     for (size_t i = 0; i < length; i++) {
@@ -182,6 +213,16 @@ static uint32_t record_crc(settings_record_t const *record)
             crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0);
     }
     return ~crc;
+}
+
+static uint32_t record_crc(settings_record_t const *record)
+{
+    return bytes_crc((uint8_t const *)record, offsetof(settings_record_t, crc));
+}
+
+static uint32_t more_crc(settings_more_t const *more)
+{
+    return bytes_crc((uint8_t const *)more, offsetof(settings_more_t, crc));
 }
 
 static settings_record_t const *bank_record(unsigned bank)
@@ -241,22 +282,39 @@ unsigned settings_autofire_half_ms(void)
 static bool record_decode(settings_record_t const *stored, settings_t *settings)
 {
     settings_record_t record;
+    settings_more_t more;
+    settings_t values;
 
     // one copy out of flash, then everything is checked against the copy
     memcpy(&record, stored, sizeof(record));
 
     if ((record.magic != SETTINGS_MAGIC) || (record.schema != SETTINGS_SCHEMA)
-        || (record.length != sizeof(settings_t)) || (record.crc != record_crc(&record)))
+        || (record.length != SETTINGS_V1_SIZE) || (record.crc != record_crc(&record)))
         return false;
 
-    if (record.values.pad_autofire >= SETTINGS_PAD_AUTOFIRE_COUNT)
-        return false;
-    record.values.pad_autofire = autofire_from_flash[record.values.pad_autofire];
+    // the added fields at their defaults, then as stored if they were
+    settings_defaults(&values);
+    memcpy(&values, record.values, SETTINGS_V1_SIZE);
+    memcpy(&more, (uint8_t const *)stored + FLASH_PAGE_SIZE, sizeof(more));
+    if ((more.magic == SETTINGS_MORE_MAGIC) && (more.length == SETTINGS_MORE_SIZE)
+        && (more.sequence == record.sequence) && (more.crc == more_crc(&more)))
+        memcpy((uint8_t *)&values + SETTINGS_V1_SIZE, more.values, SETTINGS_MORE_SIZE);
 
-    if (!settings_valid(&record.values))
+    if (values.pad_autofire >= SETTINGS_PAD_AUTOFIRE_COUNT)
         return false;
+    values.pad_autofire = autofire_from_flash[values.pad_autofire];
 
-    *settings = record.values;
+    // added fields that do not hold: as if they had not been stored
+    if (!settings_valid(&values)) {
+        settings_t plain;
+
+        settings_defaults(&plain);
+        memcpy((uint8_t *)&values + SETTINGS_V1_SIZE, (uint8_t const *)&plain + SETTINGS_V1_SIZE, SETTINGS_MORE_SIZE);
+        if (!settings_valid(&values))
+            return false;
+    }
+
+    *settings = values;
     return true;
 }
 
@@ -299,7 +357,7 @@ char const *settings_source(void)
 
 typedef struct {
     uint32_t offset;
-    uint8_t page[FLASH_PAGE_SIZE];
+    uint8_t page[2 * FLASH_PAGE_SIZE];  // the record, then the added fields
 } settings_write_t;
 
 static void write_record(void *context)
@@ -307,7 +365,7 @@ static void write_record(void *context)
     settings_write_t const *write = context;
 
     flash_range_erase(write->offset, FLASH_SECTOR_SIZE);
-    flash_range_program(write->offset, write->page, FLASH_PAGE_SIZE);
+    flash_range_program(write->offset, write->page, sizeof(write->page));
 }
 
 static void publish(settings_t const *settings)
@@ -325,8 +383,9 @@ bool settings_save(settings_t const *given)
     settings_t adjusted;
     settings_t const *settings = &adjusted;
     settings_t stored_values;
-    settings_write_t write;
+    static settings_write_t write;      // main loop only
     settings_record_t record;
+    settings_more_t more;
     unsigned bank;
     int result;
 
@@ -349,15 +408,23 @@ bool settings_save(settings_t const *given)
     memset(&record, 0, sizeof(record));
     record.magic = SETTINGS_MAGIC;
     record.schema = SETTINGS_SCHEMA;
-    record.length = sizeof(settings_t);
+    record.length = SETTINGS_V1_SIZE;
     record.sequence = current_sequence + 1u;
-    record.values = *settings;
-    record.values.pad_autofire = autofire_to_flash(settings->pad_autofire);
+    memcpy(record.values, settings, SETTINGS_V1_SIZE);
+    record.values[offsetof(settings_t, pad_autofire)] = autofire_to_flash(settings->pad_autofire);
     record.crc = record_crc(&record);
+
+    memset(&more, 0, sizeof(more));
+    more.magic = SETTINGS_MORE_MAGIC;
+    more.length = SETTINGS_MORE_SIZE;
+    more.sequence = record.sequence;
+    memcpy(more.values, (uint8_t const *)settings + SETTINGS_V1_SIZE, SETTINGS_MORE_SIZE);
+    more.crc = more_crc(&more);
 
     write.offset = SETTINGS_FLASH_OFFSET + bank * FLASH_SECTOR_SIZE;
     memset(write.page, 0xff, sizeof(write.page));
     memcpy(write.page, &record, sizeof(record));
+    memcpy(write.page + FLASH_PAGE_SIZE, &more, sizeof(more));
 
     // core1 (the mouse core) is registered as a lockout victim, so
     // flash_safe_execute() parks it in ram while xip is off

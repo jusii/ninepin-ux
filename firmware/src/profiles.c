@@ -419,3 +419,44 @@ bool profiles_remove(unsigned slot)
     memset(&next[slot], 0, sizeof(next[slot]));
     return store(next);
 }
+
+int profiles_put_many(profile_t const *list, unsigned count)
+{
+    static profile_t next[PROFILES_MAX];
+    bool changed = false;
+
+    memcpy(next, table, sizeof(next));
+    for (unsigned n = 0; n < count; n++) {
+        profile_t const *profile = &list[n];
+        int slot = -1;
+
+        if (!profile_valid(profile) || !profile->name[0])
+            return -2;
+        for (unsigned i = 0; (slot < 0) && (i < PROFILES_MAX); i++)
+            if (next[i].name[0] && (strcmp(next[i].name, profile->name) == 0))
+                slot = (int)i;
+        for (unsigned i = 0; (slot < 0) && (i < PROFILES_MAX); i++)
+            if (!next[i].name[0])
+                slot = (int)i;
+        if (slot < 0)
+            return -1;
+        if (memcmp(&next[slot], profile, sizeof(*profile)) != 0) {
+            next[slot] = *profile;
+            changed = true;
+        }
+    }
+    // unchanged: no flash wear
+    if (!changed)
+        return 0;
+    return store(next) ? 0 : -2;
+}
+
+bool profiles_clear(void)
+{
+    static profile_t next[PROFILES_MAX];
+
+    if (!profiles_count())
+        return true;
+    memset(next, 0, sizeof(next));
+    return store(next);
+}
