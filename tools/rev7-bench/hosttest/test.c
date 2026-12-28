@@ -118,6 +118,7 @@ char const *wifi_trial_result(void) { return ""; }
 char const *settings_source(void) { return "flash"; }
 char const *reset_info_reason(void) { return "power \"on\""; }
 uint32_t amiga_keyboard_missed_handshakes(void) { return 7; }
+uint32_t amiga_keyboard_edge_handshakes(void) { return 3; }
 bool disp_present(void) { return true; }
 void disp_health(uint32_t *done, uint32_t *failed) { *done = 1234; *failed = 2; }
 static int bt_forgets;

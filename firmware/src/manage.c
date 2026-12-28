@@ -391,11 +391,12 @@ static void get_status(kvmd_response_t *resp)
     put_string(&w, bt_hid_status());
     put(&w, ", \"update\": ");
     put_string(&w, ota_status());
-    put(&w, ", \"updates_need_boot\": %s, \"network_control\": %s, \"amiga_unacked\": %lu, "
+    put(&w, ", \"updates_need_boot\": %s, \"network_control\": %s, \"amiga_unacked\": %lu, \"amiga_acked_unwatched\": %lu, "
         "\"display\": {\"found\": %s, \"transfers\": %lu, \"failed\": %lu}, \"selftest_running\": %s, "
         "\"busy\": %s, \"last_request\": ",
         s->ota_needs_boot ? "true" : "false", s->net_control ? "true" : "false",
-        (unsigned long)amiga_keyboard_missed_handshakes(), disp_present() ? "true" : "false",
+        (unsigned long)amiga_keyboard_missed_handshakes(), (unsigned long)amiga_keyboard_edge_handshakes(),
+        disp_present() ? "true" : "false",
         (unsigned long)done, (unsigned long)failed, selftest_running() ? "true" : "false",
         busy ? "true" : "false");
     put_string(&w, result_text);

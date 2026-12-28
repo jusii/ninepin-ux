@@ -37,7 +37,7 @@ curl -H "$K" $N/config -o board.txt
 
 | call | what |
 |---|---|
-| `GET status` | name, firmware, slot, uptime, what started the board, last fault, mode, Wi-Fi, update state, `amiga_unacked` (key codes the Amiga did not acknowledge), `display` (found, transfers, failed), the result of the last Wi-Fi trial |
+| `GET status` | name, firmware, slot, uptime, what started the board, last fault, mode, Wi-Fi, update state, `amiga_unacked` (key codes the Amiga did not acknowledge), `amiga_acked_unwatched` (acknowledged while the board was busy: taken), `display` (found, transfers, failed), the result of the last Wi-Fi trial |
 | `GET log` | the last 2K of console output, as text |
 | `GET settings` | every setting by name, the combos and remaps |
 | `POST settings` | set what is named; the rest stays. `?keep=1`: see Wi-Fi below |

@@ -118,6 +118,12 @@ bool amiga_keyboard_idle(void);
 uint32_t amiga_keyboard_missed_handshakes(void);
 
 /**
+ * @return key codes whose acknowledge was not watched but left its edge: the
+ *         amiga took them
+ */
+uint32_t amiga_keyboard_edge_handshakes(void);
+
+/**
  * @brief Self-test: clock one raw code (bit 7: key up) out of the keyboard
  *        output now, whatever the amiga's power state, and wait for its
  *        acknowledge. Main loop; blocks like any code sent.

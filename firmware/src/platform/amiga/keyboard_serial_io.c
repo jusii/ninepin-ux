@@ -8,6 +8,7 @@
  * amiga keyboard serial interface.
  */
 
+#include "hardware/structs/io_bank0.h"
 #include "config.h"
 #include "keyboard_serial_io.h"
 #include "keyboard_map.h"
@@ -100,8 +101,6 @@ static queue_t keyboard_event_queue;
 #endif
 static uint8_t misses_in_row;
 #define AKB_ACK_MIN_US              40
-#define AKB_SELFTEST_ACK_MIN_US     12
-#define AKB_SELFTEST_TIGHT_US       100     // interrupts stay off this long past the last bit, at most
 static volatile uint32_t handshake_missed;
 
 static inline void amiga_reset_stateful_flags(void)
@@ -182,32 +181,52 @@ uint8_t get_modifier_from_hid(hid_keyboard_modifier_bm_t modifier)
     return 0;
 }
 
-// how long a low on KDAT must last to be the acknowledge. the self-test
-// shortens it: the board's own keyboard input acknowledges the moment the
-// last bit is clocked, so most of its 85 us is over before KDAT is let go
-static uint32_t ack_min_us = AKB_ACK_MIN_US;
+// the amiga acknowledges a key code by pulling KDAT low for at least 85 us.
+// a fast machine starts within microseconds of the last clock edge, while the
+// last bit is still out, and can be done before a board held up by one
+// interrupt looks. so the end of the last bit goes out with interrupts off,
+// and any of three signs is the acknowledge:
+//   - KDAT still low a moment after it is let go: the amiga holds it
+//   - a falling edge in the pin's edge latch, cleared just after the last
+//     clock edge: from then on only the amiga pulls the line low
+//   - a low of AKB_ACK_MIN_US seen while watching
+#define AKB_LAST_BIT_HOLD_US        20      // KDAT kept this long after the last clock edge
+#define AKB_EDGE_CLEAR_US           3       // into that: the clock edge's own disturbance is over
+#define AKB_RELEASE_SETTLE_US       15      // the pull-up has the line high by then
+#define AKB_ACK_END_TIMEOUT_US      2000    // an acknowledge seen is waited out this long at most
+static volatile uint32_t handshake_by_edge;
 
-// the self-test's acknowledge is over 84 us after the last clock edge, and an
-// interrupt in the 50 us before KDAT is let go is enough to arrive after it.
-// so the test sends the end of the last bit and takes its first look with
-// interrupts off; an amiga acknowledges later and for longer, and needs none
-// of this
-static bool selftest_tight;
+static inline void ack_edge_clear(void)
+{
+    gpio_acknowledge_irq(KBD_AMIGA_DAT, GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE);
+}
+
+static inline uint32_t ack_edges(void)
+{
+    return (io_bank0_hw->intr[KBD_AMIGA_DAT / 8] >> (4 * (KBD_AMIGA_DAT % 8)))
+        & (GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE);
+}
 
 /**
- * @brief Watch KDAT for a low of ack_min_us, until a time.
- * @return true if one was seen
+ * @brief Watch KDAT for the acknowledge, until a time.
+ * @return true if a low of AKB_ACK_MIN_US was seen, or one came and went
+ *         unwatched and left its falling edge
  */
 static bool ack_seen(absolute_time_t until)
 {
     while (!time_reached(until)) {
         uint32_t low_since;
 
-        if (gpio_get(KBD_AMIGA_DAT))
+        if (gpio_get(KBD_AMIGA_DAT)) {
+            if (ack_edges() & GPIO_IRQ_EDGE_FALL) {
+                handshake_by_edge++;
+                return true;
+            }
             continue;
+        }
         low_since = time_us_32();
         while (!gpio_get(KBD_AMIGA_DAT) && !time_reached(until)) {
-            if ((uint32_t)(time_us_32() - low_since) >= ack_min_us)
+            if ((uint32_t)(time_us_32() - low_since) >= AKB_ACK_MIN_US)
                 return true;
         }
     }
@@ -217,8 +236,8 @@ static bool ack_seen(absolute_time_t until)
 static void amiga_send_immediate(uint8_t keycode, bool up)
 {
     uint8_t bit_position, bit_mask = 0x80, sendcode;
-    bool tight = false;
-    uint32_t irq_state = 0;
+    uint32_t irq_state;
+    bool held;
 
     // copy input code, roll left, move msb to lsb
     sendcode = keycode | (up ? 0x80 : 0x00);
@@ -236,54 +255,63 @@ static void amiga_send_immediate(uint8_t keycode, bool up)
         sleep_us(20);
         _keyboard_gpio_set(KBD_AMIGA_CLK, LOW);
         sleep_us(20);
-        if (selftest_tight && (bit_position == 7)) {
-            irq_state = save_and_disable_interrupts();
-            tight = true;
-            _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
-            busy_wait_us(50);
-        } else {
-            _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
-            sleep_us(50); // @todo should be 20?
-        }
+        if (bit_position == 7)
+            break;
+        _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
+        sleep_us(50); // @todo should be 20?
 
         // shift the bit pattern for next iteration
         bit_mask >>= 1;
     }
 
-    // let go of /dat; the amiga acknowledges the code by pulling it low for
-    // at least 85 us, then lets go. a code sent before that is lost (a busy
-    // amiga can take milliseconds), so wait for both edges, as a real
-    // keyboard does, giving up after its 143 ms
+    // the last clock edge, letting go of /dat and the first look at it, with
+    // nothing in between
+    irq_state = save_and_disable_interrupts();
+    _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
+    busy_wait_us(AKB_EDGE_CLEAR_US);
+    ack_edge_clear();
+    busy_wait_us(AKB_LAST_BIT_HOLD_US - AKB_EDGE_CLEAR_US);
     _keyboard_gpio_set(KBD_AMIGA_DAT, HIGH);
+    busy_wait_us(AKB_RELEASE_SETTLE_US);
+    held = !gpio_get(KBD_AMIGA_DAT);
+    restore_interrupts(irq_state);
+
 #if !AKB_WAIT_HANDSHAKE
-    if (tight)
-        restore_interrupts(irq_state);
+    (void)held;
     sleep_ms(5);
     return;
 #endif
     {
-        // the ack (>= 85 us low) often starts while the last bit is still
-        // out, so the line can be low from the amiga the moment we let go; a
-        // low that ends within a few microseconds is only the pull-up rising.
-        // a low lasting AKB_ACK_MIN_US is the ack: wait for it to end
+        // a code sent before the acknowledge is over is lost (a busy amiga can
+        // take milliseconds to start), so wait for it, as a real keyboard
+        // does, giving up after its 143 ms.
         // where KDAT cannot be read back no ack ever shows: after a few misses
         // in a row wait only as long as the old fixed delay, still watching
-        absolute_time_t until = make_timeout_time_ms((misses_in_row >= AKB_NO_ACK_RUN)
-            ? AKB_NO_ACK_TIMEOUT_MS : AKB_HANDSHAKE_TIMEOUT_MS);
-        bool acked = false;
+        unsigned wait_ms = (misses_in_row >= AKB_NO_ACK_RUN) ? AKB_NO_ACK_TIMEOUT_MS : AKB_HANDSHAKE_TIMEOUT_MS;
+        bool acked = held;
 
-        if (tight) {
-            acked = ack_seen(make_timeout_time_us(AKB_SELFTEST_TIGHT_US));
-            restore_interrupts(irq_state);
-        }
         if (!acked)
-            acked = ack_seen(until);
-        if (!acked) {
+            acked = ack_seen(make_timeout_time_ms(wait_ms));
+        if (acked) {
+            // let it end
+            absolute_time_t end = make_timeout_time_us(AKB_ACK_END_TIMEOUT_US);
+
+            while (!gpio_get(KBD_AMIGA_DAT) && !time_reached(end))
+                ;
+            misses_in_row = 0;
+        } else {
+            // the first of a run goes to the log with what the line did
+            if (misses_in_row == 0) {
+                uint32_t edges = ack_edges();
+
+                ahprintf("[akb] no ack: code %02x %s, kdat %s now,%s%s in %u ms\n", keycode & 0x7f,
+                    (sendcode & 1) ? "up" : "down", gpio_get(KBD_AMIGA_DAT) ? "high" : "low",
+                    (edges & GPIO_IRQ_EDGE_FALL) ? " fell" : " no fall", (edges & GPIO_IRQ_EDGE_RISE) ? ", rose" : "",
+                    wait_ms);
+            }
             handshake_missed++;
             if (misses_in_row < 255)
                 misses_in_row++;
-        } else {
-            misses_in_row = 0;
         }
     }
     // a little air before the next code
@@ -295,6 +323,11 @@ uint32_t amiga_keyboard_missed_handshakes(void)
     return handshake_missed;
 }
 
+uint32_t amiga_keyboard_edge_handshakes(void)
+{
+    return handshake_by_edge;
+}
+
 bool amiga_selftest_send(uint8_t code)
 {
     uint32_t missed = handshake_missed;
@@ -303,11 +336,7 @@ bool amiga_selftest_send(uint8_t code)
     // every code is waited for in full, whatever went before; and the test's
     // misses are not the amiga's
     misses_in_row = 0;
-    ack_min_us = AKB_SELFTEST_ACK_MIN_US;
-    selftest_tight = true;
     amiga_send_immediate(code & 0x7f, (code & 0x80) != 0);
-    selftest_tight = false;
-    ack_min_us = AKB_ACK_MIN_US;
     misses_in_row = run;
     if (handshake_missed == missed)
         return true;
