@@ -24,6 +24,7 @@
 #include "pico/stdlib.h"
 #include "pico/util/queue.h"
 #include "hardware/gpio.h"
+#include "hardware/sync.h"
 #include "class/hid/hid.h"
 
 enum _sync_state { IDLE, SYNC };
@@ -100,6 +101,7 @@ static queue_t keyboard_event_queue;
 static uint8_t misses_in_row;
 #define AKB_ACK_MIN_US              40
 #define AKB_SELFTEST_ACK_MIN_US     12
+#define AKB_SELFTEST_TIGHT_US       100     // interrupts stay off this long past the last bit, at most
 static volatile uint32_t handshake_missed;
 
 static inline void amiga_reset_stateful_flags(void)
@@ -185,9 +187,38 @@ uint8_t get_modifier_from_hid(hid_keyboard_modifier_bm_t modifier)
 // last bit is clocked, so most of its 85 us is over before KDAT is let go
 static uint32_t ack_min_us = AKB_ACK_MIN_US;
 
+// the self-test's acknowledge is over 84 us after the last clock edge, and an
+// interrupt in the 50 us before KDAT is let go is enough to arrive after it.
+// so the test sends the end of the last bit and takes its first look with
+// interrupts off; an amiga acknowledges later and for longer, and needs none
+// of this
+static bool selftest_tight;
+
+/**
+ * @brief Watch KDAT for a low of ack_min_us, until a time.
+ * @return true if one was seen
+ */
+static bool ack_seen(absolute_time_t until)
+{
+    while (!time_reached(until)) {
+        uint32_t low_since;
+
+        if (gpio_get(KBD_AMIGA_DAT))
+            continue;
+        low_since = time_us_32();
+        while (!gpio_get(KBD_AMIGA_DAT) && !time_reached(until)) {
+            if ((uint32_t)(time_us_32() - low_since) >= ack_min_us)
+                return true;
+        }
+    }
+    return false;
+}
+
 static void amiga_send_immediate(uint8_t keycode, bool up)
 {
     uint8_t bit_position, bit_mask = 0x80, sendcode;
+    bool tight = false;
+    uint32_t irq_state = 0;
 
     // copy input code, roll left, move msb to lsb
     sendcode = keycode | (up ? 0x80 : 0x00);
@@ -205,8 +236,15 @@ static void amiga_send_immediate(uint8_t keycode, bool up)
         sleep_us(20);
         _keyboard_gpio_set(KBD_AMIGA_CLK, LOW);
         sleep_us(20);
-        _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
-        sleep_us(50); // @todo should be 20?
+        if (selftest_tight && (bit_position == 7)) {
+            irq_state = save_and_disable_interrupts();
+            tight = true;
+            _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
+            busy_wait_us(50);
+        } else {
+            _keyboard_gpio_set(KBD_AMIGA_CLK, HIGH);
+            sleep_us(50); // @todo should be 20?
+        }
 
         // shift the bit pattern for next iteration
         bit_mask >>= 1;
@@ -218,6 +256,8 @@ static void amiga_send_immediate(uint8_t keycode, bool up)
     // keyboard does, giving up after its 143 ms
     _keyboard_gpio_set(KBD_AMIGA_DAT, HIGH);
 #if !AKB_WAIT_HANDSHAKE
+    if (tight)
+        restore_interrupts(irq_state);
     sleep_ms(5);
     return;
 #endif
@@ -232,17 +272,12 @@ static void amiga_send_immediate(uint8_t keycode, bool up)
             ? AKB_NO_ACK_TIMEOUT_MS : AKB_HANDSHAKE_TIMEOUT_MS);
         bool acked = false;
 
-        while (!acked && !time_reached(until)) {
-            uint32_t low_since;
-
-            if (gpio_get(KBD_AMIGA_DAT))
-                continue;
-            low_since = time_us_32();
-            while (!gpio_get(KBD_AMIGA_DAT) && !time_reached(until)) {
-                if ((uint32_t)(time_us_32() - low_since) >= ack_min_us)
-                    acked = true;
-            }
+        if (tight) {
+            acked = ack_seen(make_timeout_time_us(AKB_SELFTEST_TIGHT_US));
+            restore_interrupts(irq_state);
         }
+        if (!acked)
+            acked = ack_seen(until);
         if (!acked) {
             handshake_missed++;
             if (misses_in_row < 255)
@@ -269,7 +304,9 @@ bool amiga_selftest_send(uint8_t code)
     // misses are not the amiga's
     misses_in_row = 0;
     ack_min_us = AKB_SELFTEST_ACK_MIN_US;
+    selftest_tight = true;
     amiga_send_immediate(code & 0x7f, (code & 0x80) != 0);
+    selftest_tight = false;
     ack_min_us = AKB_ACK_MIN_US;
     misses_in_row = run;
     if (handshake_missed == missed)
